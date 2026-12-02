@@ -1,32 +1,46 @@
-//! The launcher window and its hotkey-driven lifecycle.
+//! The launcher window: hotkey lifecycle, event translation, and rendering.
+//!
+//! All navigation and launch decisions live in [`MenuState`]; this module only
+//! turns keystrokes, hovers and clicks into [`Event`]s, renders the state, and
+//! executes the returned [`Effect`].
+
+use std::ops::Range;
+use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, WindowBounds, WindowKind,
-    WindowOptions, div, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, WindowBounds, WindowKind, WindowOptions, div,
+    px, size, uniform_list,
 };
 
+use kalpa_quick_menu::core::app_index::AppEntry;
+use kalpa_quick_menu::core::menu::{Effect, Event, MenuState, Mode};
 use kalpa_quick_menu::core::visibility::{LauncherVisibility, VisibilityAction};
-use kalpa_quick_menu::platform::hotkey::HotkeyMessage;
+use kalpa_quick_menu::platform::{hotkey::HotkeyMessage, launch};
 
 const LAUNCHER_WIDTH: f32 = 680.;
 const LAUNCHER_HEIGHT: f32 = 420.;
+const ROW_HEIGHT: f32 = 36.;
 
 /// Owns the launcher window and decides whether a hotkey press opens or closes
 /// it. The window itself is destroyed on close, so every activation starts from
 /// a clean view.
 pub struct LauncherController {
     visibility: LauncherVisibility,
+    apps: Arc<Vec<AppEntry>>,
     window: Option<AnyWindowHandle>,
 }
 
 impl LauncherController {
-    fn new(_cx: &mut Context<Self>) -> Self {
+    fn new(_cx: &mut Context<Self>, apps: Arc<Vec<AppEntry>>) -> Self {
         Self {
             visibility: LauncherVisibility::new(),
+            apps,
             window: None,
         }
     }
@@ -64,8 +78,9 @@ impl LauncherController {
         };
 
         let controller = cx.entity();
+        let apps = self.apps.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| LauncherView::new(window, cx, controller.clone()))
+            cx.new(|cx| LauncherView::new(window, cx, controller.clone(), apps.clone()))
         }) {
             Ok((handle, _view)) => {
                 self.window = Some(handle);
@@ -103,7 +118,10 @@ impl LauncherController {
 struct LauncherView {
     query: Entity<InputState>,
     controller: Entity<LauncherController>,
+    menu: MenuState,
+    scroll_handle: UniformListScrollHandle,
     _activation_subscription: Subscription,
+    _keystroke_subscription: Subscription,
     /// Only close on deactivation after the window has actually been active,
     /// so a window that is still coming up cannot close itself immediately.
     was_active: bool,
@@ -114,9 +132,28 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
         controller: Entity<LauncherController>,
+        apps: Arc<Vec<AppEntry>>,
     ) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用"));
         query.update(cx, |state, cx| state.focus(window, cx));
+
+        // The input owns the arrow keys through its own key bindings, so a
+        // root `on_key_down` never sees them. Interceptors run first and can
+        // consume the launcher's navigation keys without affecting typing.
+        let weak_view = cx.entity().downgrade();
+        let keystroke_subscription = cx.intercept_keystrokes(move |event, window, cx| {
+            let menu_event = match event.keystroke.key.as_str() {
+                "up" => Event::Move(-1),
+                "down" => Event::Move(1),
+                "enter" => Event::Confirm,
+                "escape" => Event::Cancel,
+                _ => return,
+            };
+            cx.stop_propagation();
+            if let Some(view) = weak_view.upgrade() {
+                view.update(cx, |view, cx| view.dispatch(menu_event, window, cx));
+            }
+        });
 
         let was_active = window.is_window_active();
         let activation = cx.observe_window_activation(window, |this, window, cx| {
@@ -133,8 +170,40 @@ impl LauncherView {
         Self {
             query,
             controller,
+            menu: MenuState::new((*apps).clone()),
+            scroll_handle: UniformListScrollHandle::new(),
             _activation_subscription: activation,
+            _keystroke_subscription: keystroke_subscription,
             was_active,
+        }
+    }
+
+    fn dispatch(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = (self.menu.mode(), self.menu.selected());
+        let (next, effect) = self.menu.apply(event);
+        let changed = previous != (next.mode(), next.selected());
+        self.menu = next;
+
+        if changed {
+            if self.menu.mode() == Mode::AllApps {
+                self.scroll_handle
+                    .scroll_to_item(self.menu.selected(), ScrollStrategy::Nearest);
+            }
+            cx.notify();
+        }
+
+        match effect {
+            Effect::None => {}
+            Effect::Launch(entry) => match launch::launch(&entry) {
+                Ok(()) => self.close(window, cx),
+                Err(error) => {
+                    // Keep the launcher usable so the user can pick another
+                    // entry; the failure is only recorded.
+                    log::error!("failed to launch {}: {error}", entry.display_name);
+                    cx.notify();
+                }
+            },
+            Effect::Close => self.close(window, cx),
         }
     }
 
@@ -143,27 +212,104 @@ impl LauncherView {
             .update(cx, |controller, cx| controller.on_window_closed(cx));
         window.remove_window();
     }
+
+    fn render_root(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        div()
+            .id("root-app-entry")
+            .flex()
+            .items_center()
+            .h(px(ROW_HEIGHT))
+            .px(px(12.))
+            .rounded(px(6.))
+            .bg(gpui_kit::rgb(0xeef3fb))
+            .text_size(px(14.))
+            .text_color(gpui_kit::rgb(0x1f2937))
+            .child("应用")
+            .on_click(move |_, window, cx| {
+                view.update(cx, |this, cx| this.dispatch(Event::Click(0), window, cx));
+            })
+    }
+
+    fn render_all_apps(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.menu.apps().is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(gpui_kit::rgb(0x6b7280))
+                .child("没有找到可启动的应用")
+                .into_any_element();
+        }
+
+        let view = cx.entity();
+        uniform_list(
+            "all-apps",
+            self.menu.apps().len(),
+            cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                range
+                    .map(|index| {
+                        let selected = this.menu.selected() == index;
+                        let name = this.menu.apps()[index].display_name.clone();
+                        let hover_view = view.clone();
+                        let click_view = view.clone();
+                        div()
+                            .id(("app-entry", index))
+                            .flex()
+                            .items_center()
+                            .h(px(ROW_HEIGHT))
+                            .px(px(12.))
+                            .rounded(px(6.))
+                            .when(selected, |row| row.bg(gpui_kit::rgb(0xeef3fb)))
+                            .text_size(px(14.))
+                            .text_color(gpui_kit::rgb(0x1f2937))
+                            .child(name)
+                            .on_hover(move |hovered, window, cx| {
+                                if *hovered {
+                                    hover_view.update(cx, |this, cx| {
+                                        this.dispatch(Event::HoverSelect(index), window, cx)
+                                    });
+                                }
+                            })
+                            .on_click(move |_, window, cx| {
+                                click_view.update(cx, |this, cx| {
+                                    this.dispatch(Event::Click(index), window, cx)
+                                });
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll_handle)
+        .h_full()
+        .w_full()
+        .into_any_element()
+    }
 }
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.menu.mode() {
+            Mode::Root => self.render_root(cx).into_any_element(),
+            Mode::AllApps => self.render_all_apps(cx),
+        };
+
         div()
+            .flex()
+            .flex_col()
             .size_full()
             .bg(gpui_kit::white())
             .p(px(16.))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(Input::new(&self.query).cleanable(true))
+            .child(div().flex_1().min_h(px(0.)).mt(px(8.)).child(body))
     }
 }
 
 /// Start listening for hotkey messages on the gpui foreground executor.
-pub fn install(cx: &mut App, mut hotkeys: UnboundedReceiver<HotkeyMessage>) {
-    let controller = cx.new(LauncherController::new);
+pub fn install(cx: &mut App, mut hotkeys: UnboundedReceiver<HotkeyMessage>, apps: Vec<AppEntry>) {
+    let controller = cx.new(|cx| LauncherController::new(cx, Arc::new(apps)));
 
     cx.spawn(async move |cx| {
         while let Some(message) = hotkeys.next().await {
