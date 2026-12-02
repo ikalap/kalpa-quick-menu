@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement,
@@ -122,6 +122,7 @@ struct LauncherView {
     scroll_handle: UniformListScrollHandle,
     _activation_subscription: Subscription,
     _keystroke_subscription: Subscription,
+    _query_subscription: Subscription,
     /// Only close on deactivation after the window has actually been active,
     /// so a window that is still coming up cannot close itself immediately.
     was_active: bool,
@@ -155,6 +156,18 @@ impl LauncherView {
             }
         });
 
+        // Typing, deleting, or clearing the field drives the search state.
+        let query_subscription = cx.subscribe_in(
+            &query,
+            window,
+            |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value().to_string();
+                    view.dispatch(Event::QueryChanged(query), window, cx);
+                }
+            },
+        );
+
         let was_active = window.is_window_active();
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -174,18 +187,34 @@ impl LauncherView {
             scroll_handle: UniformListScrollHandle::new(),
             _activation_subscription: activation,
             _keystroke_subscription: keystroke_subscription,
+            _query_subscription: query_subscription,
             was_active,
         }
     }
 
     fn dispatch(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        let previous = (self.menu.mode(), self.menu.selected());
+        let previous_mode = self.menu.mode();
+        let previous_selected = self.menu.selected();
+        let previous_query = self.menu.query().to_string();
         let (next, effect) = self.menu.apply(event);
-        let changed = previous != (next.mode(), next.selected());
+
+        // Esc (or another state-driven reset) clears the query in the state
+        // machine; mirror that into the visible field.
+        let current_query = self.query.read(cx).value().to_string();
+        let query_needs_sync = next.query() != current_query;
+        let changed = previous_mode != next.mode()
+            || previous_selected != next.selected()
+            || previous_query != next.query();
         self.menu = next;
 
+        if query_needs_sync {
+            let query = self.menu.query().to_string();
+            self.query
+                .update(cx, |state, cx| state.set_value(query, window, cx));
+        }
+
         if changed {
-            if self.menu.mode() == Mode::AllApps {
+            if matches!(self.menu.mode(), Mode::AllApps | Mode::Search) {
                 self.scroll_handle
                     .scroll_to_item(self.menu.selected(), ScrollStrategy::Nearest);
             }
@@ -231,8 +260,13 @@ impl LauncherView {
             })
     }
 
-    fn render_all_apps(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.menu.apps().is_empty() {
+    fn render_apps(
+        &self,
+        cx: &mut Context<Self>,
+        list_id: &'static str,
+        empty_text: &'static str,
+    ) -> AnyElement {
+        if self.menu.visible_apps().is_empty() {
             return div()
                 .size_full()
                 .flex()
@@ -240,19 +274,19 @@ impl LauncherView {
                 .justify_center()
                 .text_size(px(13.))
                 .text_color(gpui_kit::rgb(0x6b7280))
-                .child("没有找到可启动的应用")
+                .child(empty_text)
                 .into_any_element();
         }
 
         let view = cx.entity();
         uniform_list(
-            "all-apps",
-            self.menu.apps().len(),
+            list_id,
+            self.menu.visible_apps().len(),
             cx.processor(move |this, range: Range<usize>, _window, _cx| {
                 range
                     .map(|index| {
                         let selected = this.menu.selected() == index;
-                        let name = this.menu.apps()[index].display_name.clone();
+                        let name = this.menu.visible_apps()[index].display_name.clone();
                         let hover_view = view.clone();
                         let click_view = view.clone();
                         div()
@@ -293,7 +327,8 @@ impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.menu.mode() {
             Mode::Root => self.render_root(cx).into_any_element(),
-            Mode::AllApps => self.render_all_apps(cx),
+            Mode::AllApps => self.render_apps(cx, "all-apps", "没有找到可启动的应用"),
+            Mode::Search => self.render_apps(cx, "search-results", "没有匹配的应用"),
         };
 
         div()
