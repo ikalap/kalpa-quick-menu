@@ -1,3 +1,6 @@
+use kalpa_quick_menu::platform;
+
 fn main() {
-    println!("Hello, world!");
+    let index = platform::load_app_index();
+    platform::log_index(&index);
 }

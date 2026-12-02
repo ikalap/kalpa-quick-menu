@@ -3760,6 +3760,7 @@ name = "kalpa-quick-menu"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "windows 0.62.2",
 ]
 
 [[package]]
