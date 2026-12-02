@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod display;
 pub mod hotkey;
+pub mod launch;
 pub mod logging;
 pub mod single_instance;
 pub mod sort;

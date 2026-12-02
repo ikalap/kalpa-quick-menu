@@ -29,7 +29,7 @@ fn main() -> ExitCode {
         .with_quit_mode(gpui_kit::QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
-            ui::install(cx, hotkey_rx);
+            ui::install(cx, hotkey_rx, index);
         });
 
     ExitCode::SUCCESS
