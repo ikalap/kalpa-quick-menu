@@ -9,8 +9,8 @@ use gpui_kit::{
     WindowOptions, div, px, size,
 };
 
-use crate::core::visibility::{LauncherVisibility, VisibilityAction};
-use crate::platform::hotkey::HotkeyMessage;
+use kalpa_quick_menu::core::visibility::{LauncherVisibility, VisibilityAction};
+use kalpa_quick_menu::platform::hotkey::HotkeyMessage;
 
 const LAUNCHER_WIDTH: f32 = 680.;
 const LAUNCHER_HEIGHT: f32 = 420.;
@@ -43,7 +43,7 @@ impl LauncherController {
     }
 
     fn open(&mut self, cx: &mut Context<Self>) {
-        let display_id = crate::platform::display::display_under_cursor(cx);
+        let display_id = kalpa_quick_menu::platform::display::display_under_cursor(cx);
         let bounds = WindowBounds::centered(
             display_id,
             size(px(LAUNCHER_WIDTH), px(LAUNCHER_HEIGHT)),
