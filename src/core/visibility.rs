@@ -27,7 +27,10 @@ impl LauncherVisibility {
     }
 
     /// Flip visibility and report the action the caller must perform.
-    pub fn on_hotkey(&mut self) -> VisibilityAction {
+    ///
+    /// Callers in the runtime go through [`Self::on_hotkey_with_window`] so a
+    /// stale window can never turn a summon into a no-op.
+    fn on_hotkey(&mut self) -> VisibilityAction {
         if self.open {
             self.open = false;
             VisibilityAction::Close
@@ -37,8 +40,22 @@ impl LauncherVisibility {
         }
     }
 
+    /// Reconcile the tracked visibility with the window that actually exists,
+    /// then decide what this hotkey press should do.
+    ///
+    /// The window can be destroyed without the owner being notified, for
+    /// example when the user presses Alt+F4. A stale "open" flag would turn
+    /// the next hotkey press into a close of a window that is already gone, so
+    /// the launcher would appear unresponsive. Deriving the flag from the live
+    /// window first makes the following press open it again.
+    pub fn on_hotkey_with_window(&mut self, window_alive: bool) -> VisibilityAction {
+        self.open = window_alive;
+        self.on_hotkey()
+    }
+
     /// The window went away for a reason other than the hotkey (Esc, focus
-    /// loss), or opening it failed. Reset so the next hotkey opens again.
+    /// loss, Alt+F4), or opening it failed. Reset so the next hotkey opens
+    /// again.
     pub fn on_window_closed(&mut self) {
         self.open = false;
     }
@@ -85,5 +102,32 @@ mod tests {
         visibility.on_window_closed();
 
         assert_eq!(visibility.on_hotkey(), VisibilityAction::Open);
+    }
+
+    #[test]
+    fn an_externally_closed_window_opens_on_the_next_hotkey() {
+        let mut visibility = LauncherVisibility::new();
+        assert_eq!(visibility.on_hotkey(), VisibilityAction::Open);
+        assert!(visibility.is_open());
+
+        // Alt+F4 destroyed the window without the owner being notified, so the
+        // tracked flag still says "open" while no window exists.
+        assert_eq!(
+            visibility.on_hotkey_with_window(false),
+            VisibilityAction::Open
+        );
+        assert!(visibility.is_open());
+    }
+
+    #[test]
+    fn a_live_window_closes_on_the_next_hotkey() {
+        let mut visibility = LauncherVisibility::new();
+        assert_eq!(visibility.on_hotkey(), VisibilityAction::Open);
+
+        assert_eq!(
+            visibility.on_hotkey_with_window(true),
+            VisibilityAction::Close
+        );
+        assert!(!visibility.is_open());
     }
 }

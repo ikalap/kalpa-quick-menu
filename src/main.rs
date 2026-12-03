@@ -8,15 +8,19 @@ use kalpa_quick_menu::platform;
 const INSTANCE_NAME: &str = "kalpa-quick-menu-single-instance";
 
 fn main() -> ExitCode {
-    let index = platform::load_app_index();
-    platform::log_index(&index);
-
+    // Logging first so every later step, including the duplicate-instance
+    // exit and the index scan, is recorded through the same backend.
     platform::logging::init();
 
+    // Check the mutex before doing any expensive work: a second instance must
+    // exit without scanning the Start Menu.
     let Some(_instance) = platform::single_instance::acquire(INSTANCE_NAME) else {
         log::info!("another instance is already running; exiting silently");
         return ExitCode::SUCCESS;
     };
+
+    let index = platform::load_app_index();
+    platform::log_index(&index);
 
     let (hotkey_tx, hotkey_rx) = mpsc::unbounded();
     if let Err(error) = platform::hotkey::spawn(hotkey_tx) {
