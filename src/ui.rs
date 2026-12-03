@@ -32,12 +32,12 @@ const ROW_HEIGHT: f32 = 36.;
 /// a clean view.
 pub struct LauncherController {
     visibility: LauncherVisibility,
-    apps: Arc<Vec<AppEntry>>,
+    apps: Arc<[AppEntry]>,
     window: Option<AnyWindowHandle>,
 }
 
 impl LauncherController {
-    fn new(_cx: &mut Context<Self>, apps: Arc<Vec<AppEntry>>) -> Self {
+    fn new(_cx: &mut Context<Self>, apps: Arc<[AppEntry]>) -> Self {
         Self {
             visibility: LauncherVisibility::new(),
             apps,
@@ -46,9 +46,25 @@ impl LauncherController {
     }
 
     fn handle_hotkey(&mut self, cx: &mut Context<Self>) {
+        // The window can be destroyed without our listener running (for
+        // example if the platform drops it while closing). Reconcile with the
+        // handle we actually hold before toggling: a stale "open" flag would
+        // otherwise make this press try to close a window that is gone, so the
+        // next press after Alt+F4 would appear to do nothing.
+        let window_alive = self
+            .window
+            .is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_ok());
+        if !window_alive && self.window.take().is_some() {
+            log::warn!(
+                "launcher window disappeared without a close notification; resetting for the next summon"
+            );
+        }
+
         let was_open = self.visibility.is_open();
-        let action = self.visibility.on_hotkey();
-        log::debug!("hotkey toggled launcher (was_open={was_open}, action={action:?})");
+        let action = self.visibility.on_hotkey_with_window(window_alive);
+        log::debug!(
+            "hotkey toggled launcher (was_open={was_open}, window_alive={window_alive}, action={action:?})"
+        );
 
         match action {
             VisibilityAction::Open => self.open(cx),
@@ -88,7 +104,11 @@ impl LauncherController {
                     .update(cx, |_, window, _| window.activate_window())
                     .is_err()
                 {
+                    // The handle is already dead; drop it and reset the toggle
+                    // so the next hotkey press opens a fresh window.
                     log::warn!("launcher window vanished immediately after creation");
+                    self.window = None;
+                    self.visibility.on_window_closed();
                 }
             }
             Err(error) => {
@@ -133,7 +153,7 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
         controller: Entity<LauncherController>,
-        apps: Arc<Vec<AppEntry>>,
+        apps: Arc<[AppEntry]>,
     ) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用"));
         query.update(cx, |state, cx| state.focus(window, cx));
@@ -180,10 +200,19 @@ impl LauncherView {
             }
         });
 
+        // Alt+F4 and other system close paths destroy the window without going
+        // through `close`. Reset the controller before the window is gone so
+        // the tracked visibility can never outlive it.
+        let close_controller = controller.clone();
+        window.on_window_should_close(&*cx, move |_window, cx| {
+            close_controller.update(cx, |controller, cx| controller.on_window_closed(cx));
+            true
+        });
+
         Self {
             query,
             controller,
-            menu: MenuState::new((*apps).clone()),
+            menu: MenuState::new(apps),
             scroll_handle: UniformListScrollHandle::new(),
             _activation_subscription: activation,
             _keystroke_subscription: keystroke_subscription,
@@ -193,26 +222,26 @@ impl LauncherView {
     }
 
     fn dispatch(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let was_search = self.menu.mode() == Mode::Search;
+        let is_cancel = matches!(&event, Event::Cancel);
+        let query_changed = matches!(&event, Event::QueryChanged(_));
         let previous_mode = self.menu.mode();
         let previous_selected = self.menu.selected();
-        let previous_query = self.menu.query().to_string();
-        let (next, effect) = self.menu.apply(event);
 
-        // Esc (or another state-driven reset) clears the query in the state
-        // machine; mirror that into the visible field.
-        let current_query = self.query.read(cx).value().to_string();
-        let query_needs_sync = next.query() != current_query;
-        let changed = previous_mode != next.mode()
-            || previous_selected != next.selected()
-            || previous_query != next.query();
-        self.menu = next;
+        let effect = self.menu.apply(event);
 
-        if query_needs_sync {
-            let query = self.menu.query().to_string();
+        // The input field owns the query; the state machine never keeps a
+        // second copy. Esc from search returns to the root menu, so the field
+        // is cleared here to match. Typing works in the other direction: every
+        // `InputEvent::Change` carries the text into `Event::QueryChanged`.
+        if was_search && is_cancel && self.menu.mode() == Mode::Root {
             self.query
-                .update(cx, |state, cx| state.set_value(query, window, cx));
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
 
+        let changed = query_changed
+            || previous_mode != self.menu.mode()
+            || previous_selected != self.menu.selected();
         if changed {
             if matches!(self.menu.mode(), Mode::AllApps | Mode::Search) {
                 self.scroll_handle
@@ -266,7 +295,7 @@ impl LauncherView {
         list_id: &'static str,
         empty_text: &'static str,
     ) -> AnyElement {
-        if self.menu.visible_apps().is_empty() {
+        if self.menu.row_count() == 0 {
             return div()
                 .size_full()
                 .flex()
@@ -281,12 +310,17 @@ impl LauncherView {
         let view = cx.entity();
         uniform_list(
             list_id,
-            self.menu.visible_apps().len(),
+            self.menu.row_count(),
             cx.processor(move |this, range: Range<usize>, _window, _cx| {
                 range
                     .map(|index| {
                         let selected = this.menu.selected() == index;
-                        let name = this.menu.visible_apps()[index].display_name.clone();
+                        let name = this
+                            .menu
+                            .visible_app(index)
+                            .expect("visible row has an application")
+                            .display_name
+                            .clone();
                         let hover_view = view.clone();
                         let click_view = view.clone();
                         div()
@@ -344,7 +378,7 @@ impl Render for LauncherView {
 
 /// Start listening for hotkey messages on the gpui foreground executor.
 pub fn install(cx: &mut App, mut hotkeys: UnboundedReceiver<HotkeyMessage>, apps: Vec<AppEntry>) {
-    let controller = cx.new(|cx| LauncherController::new(cx, Arc::new(apps)));
+    let controller = cx.new(|cx| LauncherController::new(cx, Arc::from(apps)));
 
     cx.spawn(async move |cx| {
         while let Some(message) = hotkeys.next().await {

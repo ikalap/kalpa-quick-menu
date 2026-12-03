@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-这是一个刚初始化的脚手架仓库:单二进制 crate,`src/main.rs` 目前只有 `Hello, world!`。依赖只有 `gpui-kit 0.12`(启用 `gpui-fast` feature,即 longbridge 的 gpui 分支),`cargo check` 已通过,但尚未写入任何使用 `gpui-kit` 的代码。README 描述的目标是**用 Win+Space 唤出的快速启动菜单**。在实现之前,不要假定已有 UI 代码或热键逻辑存在。
+已实现 Win+Space 应用启动器 v1,可作为常驻后台进程运行。全局热键由 `WH_KEYBOARD_LL` 低级键盘钩子识别(系统已占用 `RegisterHotKey` 的 Win+Space),命名互斥量保证单实例。启动器窗口无边框、置顶、居中,每次唤起重建;应用索引合并开始菜单快捷方式与 UWP 应用,去重后按区域感知排序,支持浏览、模糊搜索和启动。应用索引由开始菜单 `.lnk`、`shell:AppsFolder` 与注册表 App Paths 组装。日志写入 `%LOCALAPPDATA%\kalpa-quick-menu\app.log`。当前测试全部通过,`cargo check` 无 warning。
 
 ## 常用命令
 
@@ -21,12 +21,21 @@ cargo clippy             # lint
 ## 环境约束
 
 - **工具链必须 ≥ 1.100**:`gpui-fast-macros 0.1.20` 和 `gpui-pre-macros 0.3.15` 使用了 `str::trim_prefix`(feature `trim_prefix_suffix`),该 API 在 1.100 才稳定。低于 1.100 会报 E0658,且无法用 stable 上的 workaround 绕过(gpui 上游未加 `#![feature]`)。本项目已验证在 rustc 1.100.1 上可编译。
-- 目标平台是 Windows。`Win+Space` 是 Windows 系统默认的输入法切换快捷键,实现全局热键前需要考虑冲突(例如改用 `RegisterHotKey` 注册后与输入法的交互,或选择其他组合键)。
-- 二进制 crate 应提交 `Cargo.lock` 以保证构建可复现;当前 `.gitignore` 只忽略 `/target`,但 lockfile 尚未生成/提交。
+- 目标平台是 Windows;依赖 `gpui-kit 0.12`(启用 `gpui-fast` feature)与 `windows 0.62`。
+- `Win+Space` 是 Windows 系统默认的输入法切换快捷键,`RegisterHotKey` 会返回 1409,因此使用低级键盘钩子强占该组合。运行期间系统输入法与键盘布局切换会失效(仍可通过任务栏切换),部分安全软件可能拦截钩子。这是 v1 的已知取舍。
+- 仓库提交 `Cargo.lock` 以保证构建可复现;`.gitignore` 只忽略 `/target`。
+- 项目无托盘、无开机自启;运行中的进程只能通过终端中断或任务管理器退出。不要用 `cargo run` 做自动化验证,它会安装全局钩子并打开窗口。
 
 ## 代码结构
 
-目前只有单文件入口 `src/main.rs`。引入 gpui/gpui-kit 后,预期会把入口拆分为:应用/窗口初始化、菜单视图组件、全局热键注册、启动项数据源。真正做到这一步时再据此更新本文件。
+分成四层:
+
+- `core`:纯 Rust,无 gpui / Windows 依赖。包含交互状态机(`menu`)、应用索引的合并/去重/排序与维护类条目过滤(`app_index`)、模糊搜索(`search`)、热键识别(`hotkey`)与可见性状态(`visibility`)。测试集中在这些模块。
+- `platform`:Windows 适配层。`apps` 负责开始菜单、AppsFolder 与 App Paths 的扫描和解析,`hotkey` 运行钩子线程,`launch` 调用 ShellExecute,另有 `logging`、`single_instance`、`display`、`sort`。
+- `ui`:gpui 窗口、搜索框、列表渲染和事件翻译;把键盘/鼠标事件交给 `core` 的状态机,并执行其返回的效果。
+- `main`:装配顺序为日志初始化 → 单实例检查 → 应用索引扫描 → 热键线程 → gpui 事件循环。单实例检查必须早于索引扫描。
+
+应用条目从开始菜单快捷方式启动时直接打开 `.lnk`,以保留参数与工作目录;UWP 条目通过 `shell:AppsFolder\<AppID>` 启动。
 
 ## Agent skills
 

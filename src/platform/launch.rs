@@ -6,16 +6,27 @@ use windows::core::PCWSTR;
 
 use crate::core::app_index::{AppEntry, LaunchTarget};
 
-/// Opens the application with the shell, the same way a Start Menu shortcut
-/// would.
+/// Opens the application with the shell, the same way the Start Menu would.
 ///
-/// Desktop entries are opened by executable path; UWP entries are opened by
-/// their `shell:AppsFolder\<AppID>` moniker. A failure is returned to the
-/// caller so it can log the problem and leave the launcher window usable.
+/// Start Menu entries are opened through their `.lnk`, so the shell applies the
+/// shortcut's arguments and working directory instead of just starting the
+/// executable. Direct paths and UWP entries are opened the same way as before:
+/// a path directly, and UWP through its `shell:AppsFolder\<AppID>` moniker. A
+/// failure is returned to the caller so it can log the problem and leave the
+/// launcher window usable.
 pub fn launch(entry: &AppEntry) -> Result<(), String> {
-    match &entry.launch {
-        LaunchTarget::Path(path) => execute_open(&path.to_string_lossy()),
-        LaunchTarget::Uwp(app_id) => execute_open(&format!(r"shell:AppsFolder\{app_id}")),
+    execute_open(&launch_argument(&entry.launch))
+}
+
+/// The path or moniker handed to `ShellExecuteW`.
+///
+/// A Start Menu entry opens its `.lnk` rather than the executable it points to,
+/// so the shell applies the shortcut's arguments and working directory.
+fn launch_argument(target: &LaunchTarget) -> String {
+    match target {
+        LaunchTarget::Shortcut { shortcut, .. } => shortcut.to_string_lossy().into_owned(),
+        LaunchTarget::Path(path) => path.to_string_lossy().into_owned(),
+        LaunchTarget::Uwp(app_id) => format!(r"shell:AppsFolder\{app_id}"),
     }
 }
 
@@ -48,4 +59,35 @@ fn execute_open(file: &str) -> Result<(), String> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn shortcuts_are_opened_through_the_link_not_the_resolved_executable() {
+        let target = LaunchTarget::Shortcut {
+            shortcut: PathBuf::from(r"C:\Menu\App.lnk"),
+            target: PathBuf::from(r"C:\Apps\app.exe"),
+        };
+
+        assert_eq!(launch_argument(&target), r"C:\Menu\App.lnk");
+    }
+
+    #[test]
+    fn direct_paths_are_opened_as_is() {
+        let target = LaunchTarget::Path(PathBuf::from(r"C:\Apps\app.exe"));
+
+        assert_eq!(launch_argument(&target), r"C:\Apps\app.exe");
+    }
+
+    #[test]
+    fn uwp_entries_use_the_apps_folder_moniker() {
+        let target = LaunchTarget::Uwp("Family!App".to_string());
+
+        assert_eq!(launch_argument(&target), r"shell:AppsFolder\Family!App");
+    }
 }

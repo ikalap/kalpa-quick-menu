@@ -3,6 +3,14 @@
 //! The UI layer translates keyboard and mouse input into [`Event`]s and
 //! executes the returned [`Effect`]. All decisions about levels, selection and
 //! what counts as an action live here, so they can be tested without a window.
+//!
+//! The state owns the application index behind an [`Arc`] and stores search
+//! results as positions into that index. Events mutate the state in place, so
+//! navigating the menu never copies the index or the rendered rows. The query
+//! itself is not stored here: the input field is the single source of truth and
+//! every [`Event::QueryChanged`] carries the current text.
+
+use std::sync::Arc;
 
 use crate::core::app_index::AppEntry;
 use crate::core::search;
@@ -52,19 +60,18 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuState {
     mode: Mode,
-    apps: Vec<AppEntry>,
-    results: Vec<AppEntry>,
-    query: String,
+    apps: Arc<[AppEntry]>,
+    /// Positions into `apps`. Search never copies entries.
+    results: Vec<usize>,
     selected: usize,
 }
 
 impl MenuState {
-    pub fn new(apps: Vec<AppEntry>) -> Self {
+    pub fn new(apps: impl Into<Arc<[AppEntry]>>) -> Self {
         Self {
             mode: Mode::Root,
-            apps,
+            apps: apps.into(),
             results: Vec::new(),
-            query: String::new(),
             selected: 0,
         }
     }
@@ -73,29 +80,18 @@ impl MenuState {
         self.mode
     }
 
+    /// The complete, already sorted application index.
     pub fn apps(&self) -> &[AppEntry] {
         &self.apps
     }
 
-    pub fn results(&self) -> &[AppEntry] {
-        &self.results
-    }
-
-    pub fn query(&self) -> &str {
-        &self.query
+    /// Number of rows matching the current search query.
+    pub fn result_count(&self) -> usize {
+        self.results.len()
     }
 
     pub fn selected(&self) -> usize {
         self.selected
-    }
-
-    /// The applications shown in the current mode, in display order.
-    pub fn visible_apps(&self) -> &[AppEntry] {
-        match self.mode {
-            Mode::Root => &[],
-            Mode::AllApps => &self.apps,
-            Mode::Search => &self.results,
-        }
     }
 
     /// Number of rows rendered in the current mode.
@@ -107,78 +103,84 @@ impl MenuState {
         }
     }
 
-    /// The application under the selection, if the current row is an app.
-    pub fn selected_app(&self) -> Option<&AppEntry> {
+    /// The application at a visible row, in display order.
+    pub fn visible_app(&self, index: usize) -> Option<&AppEntry> {
         match self.mode {
             Mode::Root => None,
-            Mode::AllApps => self.apps.get(self.selected),
-            Mode::Search => self.results.get(self.selected),
+            Mode::AllApps => self.apps.get(index),
+            Mode::Search => self
+                .results
+                .get(index)
+                .and_then(|position| self.apps.get(*position)),
         }
     }
 
-    /// Apply one event and report what the UI should do next.
-    pub fn apply(&self, event: Event) -> (Self, Effect) {
-        let mut next = self.clone();
-        let effect = match event {
+    /// The application under the selection, if the current row is an app.
+    pub fn selected_app(&self) -> Option<&AppEntry> {
+        self.visible_app(self.selected)
+    }
+
+    /// Apply one event in place and report what the UI should do next.
+    pub fn apply(&mut self, event: Event) -> Effect {
+        match event {
             Event::QueryChanged(query) if query.is_empty() => {
-                next.mode = Mode::Root;
-                next.query.clear();
-                next.results.clear();
-                next.selected = 0;
+                self.mode = Mode::Root;
+                self.results.clear();
+                self.selected = 0;
                 Effect::None
             }
             Event::QueryChanged(query) => {
-                next.query = query;
-                next.results = search::filter(&next.apps, &next.query)
+                self.results = search::filter(&self.apps, &query)
                     .into_iter()
-                    .map(|(app, _score)| app)
+                    .map(|(position, _score)| position)
                     .collect();
-                next.mode = Mode::Search;
-                next.selected = 0;
+                self.mode = Mode::Search;
+                self.selected = 0;
                 Effect::None
             }
-            Event::Move(delta) if next.mode != Mode::Root => {
-                let rows = next.row_count();
+            Event::Move(delta) if self.mode != Mode::Root => {
+                let rows = self.row_count();
                 if rows > 0 {
                     let last = rows as i64 - 1;
-                    next.selected = (next.selected as i64 + delta as i64).clamp(0, last) as usize;
+                    self.selected = (self.selected as i64 + delta as i64).clamp(0, last) as usize;
                 }
                 Effect::None
             }
-            Event::Confirm if next.mode == Mode::Root => {
-                next.mode = Mode::AllApps;
-                next.selected = 0;
+            Event::Confirm if self.mode == Mode::Root => {
+                self.mode = Mode::AllApps;
+                self.selected = 0;
                 Effect::None
             }
-            Event::Confirm => next
+            Event::Confirm => self
                 .selected_app()
                 .cloned()
                 .map(Effect::Launch)
                 .unwrap_or(Effect::None),
-            Event::Cancel if next.mode == Mode::Root => Effect::Close,
+            Event::Cancel if self.mode == Mode::Root => Effect::Close,
             Event::Cancel => {
-                next.mode = Mode::Root;
-                next.query.clear();
-                next.results.clear();
-                next.selected = 0;
+                self.mode = Mode::Root;
+                self.results.clear();
+                self.selected = 0;
                 Effect::None
             }
-            Event::HoverSelect(index) if next.mode != Mode::Root && index < next.row_count() => {
-                next.selected = index;
+            Event::HoverSelect(index) if self.mode != Mode::Root && index < self.row_count() => {
+                self.selected = index;
                 Effect::None
             }
-            Event::Click(index) if next.mode != Mode::Root && index < next.row_count() => {
-                next.selected = index;
-                Effect::Launch(next.visible_apps()[index].clone())
+            Event::Click(index) if self.mode != Mode::Root && index < self.row_count() => {
+                self.selected = index;
+                self.visible_app(index)
+                    .cloned()
+                    .map(Effect::Launch)
+                    .unwrap_or(Effect::None)
             }
-            Event::Click(0) if next.mode == Mode::Root => {
-                next.mode = Mode::AllApps;
-                next.selected = 0;
+            Event::Click(0) if self.mode == Mode::Root => {
+                self.mode = Mode::AllApps;
+                self.selected = 0;
                 Effect::None
             }
             _ => Effect::None,
-        };
-        (next, effect)
+        }
     }
 }
 
@@ -201,9 +203,17 @@ mod tests {
         MenuState::new(vec![app("Bravo"), app("Charlie")])
     }
 
+    fn all_apps_state() -> MenuState {
+        let mut state = state();
+        assert_eq!(state.apply(Event::Confirm), Effect::None);
+        state
+    }
+
     #[test]
     fn confirming_the_root_menu_opens_all_apps() {
-        let (state, effect) = state().apply(Event::Confirm);
+        let mut state = state();
+
+        let effect = state.apply(Event::Confirm);
 
         assert_eq!(state.mode(), Mode::AllApps);
         assert_eq!(effect, Effect::None);
@@ -211,16 +221,16 @@ mod tests {
 
     #[test]
     fn cancelling_from_the_root_closes_the_launcher() {
-        let (_, effect) = state().apply(Event::Cancel);
+        let effect = state().apply(Event::Cancel);
 
         assert_eq!(effect, Effect::Close);
     }
 
     #[test]
     fn cancelling_all_apps_returns_to_the_root_menu() {
-        let (all_apps, _) = state().apply(Event::Confirm);
+        let mut state = all_apps_state();
 
-        let (state, effect) = all_apps.apply(Event::Cancel);
+        let effect = state.apply(Event::Cancel);
 
         assert_eq!(state.mode(), Mode::Root);
         assert_eq!(state.selected(), 0);
@@ -229,9 +239,9 @@ mod tests {
 
     #[test]
     fn moving_down_selects_the_next_app() {
-        let (all_apps, _) = state().apply(Event::Confirm);
+        let mut state = all_apps_state();
 
-        let (state, effect) = all_apps.apply(Event::Move(1));
+        let effect = state.apply(Event::Move(1));
 
         assert_eq!(state.selected(), 1);
         assert_eq!(
@@ -243,10 +253,10 @@ mod tests {
 
     #[test]
     fn moving_up_selects_the_previous_app() {
-        let (all_apps, _) = state().apply(Event::Confirm);
-        let (all_apps, _) = all_apps.apply(Event::Move(1));
+        let mut state = all_apps_state();
+        state.apply(Event::Move(1));
 
-        let (state, _) = all_apps.apply(Event::Move(-1));
+        state.apply(Event::Move(-1));
 
         assert_eq!(
             state.selected_app().map(|app| app.display_name.as_str()),
@@ -256,22 +266,24 @@ mod tests {
 
     #[test]
     fn selection_clamps_at_both_ends_without_wrapping() {
-        let (all_apps, _) = state().apply(Event::Confirm);
+        let mut state = all_apps_state();
 
-        let (all_apps, _) = all_apps.apply(Event::Move(-1));
-        assert_eq!(all_apps.selected(), 0);
+        state.apply(Event::Move(-1));
+        assert_eq!(state.selected(), 0);
 
-        let (all_apps, _) = all_apps.apply(Event::Move(1));
-        let (all_apps, _) = all_apps.apply(Event::Move(1));
-        assert_eq!(all_apps.selected(), 1);
+        state.apply(Event::Move(1));
+        state.apply(Event::Move(1));
+        assert_eq!(state.selected(), 1);
 
-        let (all_apps, _) = all_apps.apply(Event::Move(1));
-        assert_eq!(all_apps.selected(), 1);
+        state.apply(Event::Move(1));
+        assert_eq!(state.selected(), 1);
     }
 
     #[test]
     fn moving_in_the_root_menu_keeps_its_single_row_selected() {
-        let (state, effect) = state().apply(Event::Move(1));
+        let mut state = state();
+
+        let effect = state.apply(Event::Move(1));
 
         assert_eq!(state.mode(), Mode::Root);
         assert_eq!(state.selected(), 0);
@@ -280,10 +292,10 @@ mod tests {
 
     #[test]
     fn confirming_all_apps_launches_the_selected_app() {
-        let (all_apps, _) = state().apply(Event::Confirm);
-        let (all_apps, _) = all_apps.apply(Event::Move(1));
+        let mut state = all_apps_state();
+        state.apply(Event::Move(1));
 
-        let (state, effect) = all_apps.apply(Event::Confirm);
+        let effect = state.apply(Event::Confirm);
 
         assert_eq!(state.selected(), 1);
         assert_eq!(effect, Effect::Launch(app("Charlie")));
@@ -291,9 +303,9 @@ mod tests {
 
     #[test]
     fn clicking_an_app_selects_and_launches_it() {
-        let (all_apps, _) = state().apply(Event::Confirm);
+        let mut state = all_apps_state();
 
-        let (state, effect) = all_apps.apply(Event::Click(1));
+        let effect = state.apply(Event::Click(1));
 
         assert_eq!(state.selected(), 1);
         assert_eq!(effect, Effect::Launch(app("Charlie")));
@@ -301,9 +313,9 @@ mod tests {
 
     #[test]
     fn hovering_moves_the_selection_without_launching() {
-        let (all_apps, _) = state().apply(Event::Confirm);
+        let mut state = all_apps_state();
 
-        let (state, effect) = all_apps.apply(Event::HoverSelect(1));
+        let effect = state.apply(Event::HoverSelect(1));
 
         assert_eq!(state.selected(), 1);
         assert_eq!(effect, Effect::None);
@@ -311,9 +323,10 @@ mod tests {
 
     #[test]
     fn confirming_an_empty_all_apps_list_does_nothing() {
-        let (all_apps, _) = MenuState::new(Vec::new()).apply(Event::Confirm);
+        let mut state = MenuState::new(Vec::<AppEntry>::new());
+        state.apply(Event::Confirm);
 
-        let (state, effect) = all_apps.apply(Event::Confirm);
+        let effect = state.apply(Event::Confirm);
 
         assert_eq!(state.mode(), Mode::AllApps);
         assert_eq!(effect, Effect::None);
@@ -330,19 +343,19 @@ mod tests {
 
     #[test]
     fn all_apps_shows_every_app_with_the_first_one_selected() {
-        let (all_apps, _) = state().apply(Event::Confirm);
+        let state = all_apps_state();
 
-        assert_eq!(all_apps.row_count(), 2);
-        assert_eq!(all_apps.selected(), 0);
+        assert_eq!(state.row_count(), 2);
+        assert_eq!(state.selected(), 0);
     }
 
     #[test]
     fn a_new_state_discards_previous_navigation() {
-        let (all_apps, _) = state().apply(Event::Confirm);
-        let (all_apps, _) = all_apps.apply(Event::Move(1));
-        assert_eq!(all_apps.selected(), 1);
+        let mut state = all_apps_state();
+        state.apply(Event::Move(1));
+        assert_eq!(state.selected(), 1);
 
-        let fresh = MenuState::new(all_apps.apps().to_vec());
+        let fresh = MenuState::new(state.apps().to_vec());
 
         assert_eq!(fresh.mode(), Mode::Root);
         assert_eq!(fresh.selected(), 0);
@@ -350,13 +363,13 @@ mod tests {
 
     #[test]
     fn mouse_events_outside_the_list_change_nothing() {
-        let (all_apps, _) = state().apply(Event::Confirm);
+        let mut state = all_apps_state();
 
-        let (state, effect) = all_apps.apply(Event::Click(99));
+        let effect = state.apply(Event::Click(99));
         assert_eq!(state.selected(), 0);
         assert_eq!(effect, Effect::None);
 
-        let (state, effect) = state.apply(Event::HoverSelect(99));
+        let effect = state.apply(Event::HoverSelect(99));
         assert_eq!(state.selected(), 0);
         assert_eq!(effect, Effect::None);
     }
@@ -367,32 +380,34 @@ mod tests {
 
     #[test]
     fn typing_from_the_root_menu_enters_search() {
-        let (state, effect) = state().apply(Event::QueryChanged("ch".to_string()));
+        let mut state = state();
+
+        let effect = state.apply(Event::QueryChanged("ch".to_string()));
 
         assert_eq!(state.mode(), Mode::Search);
-        assert_eq!(state.query(), "ch");
         assert_eq!(state.selected(), 0);
-        assert_eq!(state.results().len(), 1);
-        assert_eq!(state.results()[0].display_name, "Charlie");
+        assert_eq!(state.result_count(), 1);
+        assert_eq!(state.visible_app(0).unwrap().display_name, "Charlie");
         assert_eq!(effect, Effect::None);
     }
 
     #[test]
     fn typing_from_all_apps_enters_search() {
-        let (all_apps, _) = search_state().apply(Event::Confirm);
+        let mut state = search_state();
+        state.apply(Event::Confirm);
 
-        let (state, effect) = all_apps.apply(Event::QueryChanged("ch".to_string()));
+        let effect = state.apply(Event::QueryChanged("ch".to_string()));
 
         assert_eq!(state.mode(), Mode::Search);
-        assert_eq!(state.query(), "ch");
-        assert_eq!(state.results().len(), 2);
+        assert_eq!(state.result_count(), 2);
         assert_eq!(effect, Effect::None);
     }
 
     #[test]
     fn the_first_search_result_is_selected_by_default() {
-        let (state, _) = search_state().apply(Event::QueryChanged("c".to_string()));
-        let first = state.results()[0].display_name.clone();
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("c".to_string()));
+        let first = state.visible_app(0).unwrap().display_name.clone();
 
         assert_eq!(state.selected(), 0);
         assert_eq!(
@@ -403,11 +418,12 @@ mod tests {
 
     #[test]
     fn changing_the_query_resets_the_selection_to_the_first_result() {
-        let (state, _) = search_state().apply(Event::QueryChanged("c".to_string()));
-        let (state, _) = state.apply(Event::Move(1));
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("c".to_string()));
+        state.apply(Event::Move(1));
         assert_eq!(state.selected(), 1);
 
-        let (state, _) = state.apply(Event::QueryChanged("ch".to_string()));
+        state.apply(Event::QueryChanged("ch".to_string()));
 
         assert_eq!(state.mode(), Mode::Search);
         assert_eq!(state.selected(), 0);
@@ -415,20 +431,22 @@ mod tests {
 
     #[test]
     fn confirming_the_first_search_result_launches_it() {
-        let (state, _) = search_state().apply(Event::QueryChanged("calc".to_string()));
-        let expected = state.results()[0].clone();
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("calc".to_string()));
+        let expected = state.selected_app().unwrap().clone();
 
-        let (_, effect) = state.apply(Event::Confirm);
+        let effect = state.apply(Event::Confirm);
 
         assert_eq!(effect, Effect::Launch(expected));
     }
 
     #[test]
     fn confirming_an_empty_search_result_does_nothing() {
-        let (state, _) = search_state().apply(Event::QueryChanged("zzz".to_string()));
-        assert!(state.results().is_empty());
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("zzz".to_string()));
+        assert_eq!(state.result_count(), 0);
 
-        let (state, effect) = state.apply(Event::Confirm);
+        let effect = state.apply(Event::Confirm);
 
         assert_eq!(state.mode(), Mode::Search);
         assert_eq!(effect, Effect::None);
@@ -436,60 +454,63 @@ mod tests {
 
     #[test]
     fn backspacing_the_query_to_empty_returns_to_the_root_menu() {
-        let (state, _) = search_state().apply(Event::QueryChanged("ch".to_string()));
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("ch".to_string()));
 
-        let (state, effect) = state.apply(Event::QueryChanged(String::new()));
+        let effect = state.apply(Event::QueryChanged(String::new()));
 
         assert_eq!(state.mode(), Mode::Root);
-        assert_eq!(state.query(), "");
         assert_eq!(state.selected(), 0);
-        assert!(state.results().is_empty());
+        assert_eq!(state.result_count(), 0);
         assert_eq!(effect, Effect::None);
     }
 
     #[test]
-    fn escaping_search_clears_the_query_and_returns_to_the_root_menu() {
-        let (state, _) = search_state().apply(Event::QueryChanged("ch".to_string()));
+    fn escaping_search_clears_the_results_and_returns_to_the_root_menu() {
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("ch".to_string()));
 
-        let (state, effect) = state.apply(Event::Cancel);
+        let effect = state.apply(Event::Cancel);
 
         assert_eq!(state.mode(), Mode::Root);
-        assert_eq!(state.query(), "");
         assert_eq!(state.selected(), 0);
-        assert!(state.results().is_empty());
+        assert_eq!(state.result_count(), 0);
         assert_eq!(effect, Effect::None);
     }
 
     #[test]
     fn escape_from_search_returns_to_root_before_closing() {
-        let (state, _) = search_state().apply(Event::QueryChanged("ch".to_string()));
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("ch".to_string()));
 
-        let (state, effect) = state.apply(Event::Cancel);
+        let effect = state.apply(Event::Cancel);
         assert_eq!(state.mode(), Mode::Root);
         assert_eq!(effect, Effect::None);
 
-        let (_, effect) = state.apply(Event::Cancel);
+        let effect = state.apply(Event::Cancel);
         assert_eq!(effect, Effect::Close);
     }
 
     #[test]
     fn moving_within_search_results_clamps_at_both_ends() {
-        let (state, _) = search_state().apply(Event::QueryChanged("c".to_string()));
-        assert_eq!(state.results().len(), 3);
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("c".to_string()));
+        assert_eq!(state.result_count(), 3);
 
-        let (state, _) = state.apply(Event::Move(-1));
+        state.apply(Event::Move(-1));
         assert_eq!(state.selected(), 0);
 
-        let (state, _) = state.apply(Event::Move(5));
-        assert_eq!(state.selected(), state.results().len() - 1);
+        state.apply(Event::Move(5));
+        assert_eq!(state.selected(), state.result_count() - 1);
     }
 
     #[test]
     fn clicking_a_search_result_launches_it() {
-        let (state, _) = search_state().apply(Event::QueryChanged("chr".to_string()));
-        let expected = state.results()[0].clone();
+        let mut state = search_state();
+        state.apply(Event::QueryChanged("chr".to_string()));
+        let expected = state.selected_app().unwrap().clone();
 
-        let (state, effect) = state.apply(Event::Click(0));
+        let effect = state.apply(Event::Click(0));
 
         assert_eq!(state.selected(), 0);
         assert_eq!(effect, Effect::Launch(expected));
@@ -497,10 +518,28 @@ mod tests {
 
     #[test]
     fn an_empty_query_on_the_root_menu_keeps_it_at_the_root() {
-        let (state, effect) = state().apply(Event::QueryChanged(String::new()));
+        let mut state = state();
+
+        let effect = state.apply(Event::QueryChanged(String::new()));
 
         assert_eq!(state.mode(), Mode::Root);
-        assert_eq!(state.query(), "");
         assert_eq!(effect, Effect::None);
+    }
+
+    #[test]
+    fn search_results_reference_the_shared_application_index() {
+        // Positions in the result list point back at the same `AppEntry` the
+        // index owns, so selecting or launching does not copy the index.
+        let apps: Arc<[AppEntry]> = vec![app("Calculator"), app("Charlie"), app("Chrome")].into();
+        let mut state = MenuState::new(apps.clone());
+        state.apply(Event::QueryChanged("chr".to_string()));
+
+        let launched = state.apply(Event::Confirm);
+        let Effect::Launch(entry) = launched else {
+            panic!("expected a launch effect");
+        };
+
+        assert!(Arc::ptr_eq(&apps, &state.apps));
+        assert_eq!(entry, apps[2]);
     }
 }

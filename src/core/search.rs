@@ -11,30 +11,32 @@ const CONSECUTIVE: i64 = 5;
 const WORD_START: i64 = 10;
 const GAP: i64 = 1;
 
-/// Returns every application whose display name fuzzy-matches `query`,
-/// paired with its score, highest score first. Ties are ordered by name.
+/// Returns the indices of every application whose display name fuzzy-matches
+/// `query`, paired with its score, highest score first. Ties are ordered by
+/// name. Indices point into `apps`, so the caller never clones the index.
 ///
 /// An empty query matches every application with a score of 0.
-pub fn filter(apps: &[AppEntry], query: &str) -> Vec<(AppEntry, i64)> {
+pub fn filter(apps: &[AppEntry], query: &str) -> Vec<(usize, i64)> {
     let query: Vec<char> = query.chars().collect();
 
-    let mut matches: Vec<(AppEntry, i64)> = apps
+    let mut matches: Vec<(usize, i64)> = apps
         .iter()
-        .filter_map(|app| {
+        .enumerate()
+        .filter_map(|(index, app)| {
             let name: Vec<char> = app.display_name.chars().collect();
-            score_name(&name, &query).map(|score| (app.clone(), score))
+            score_name(&name, &query).map(|score| (index, score))
         })
         .collect();
 
     // A stable sort by score keeps the app index's name order for ties, and
     // the explicit name comparison makes the tie rule independent of caller
     // ordering.
-    matches.sort_by(|(a_app, a_score), (b_app, b_score)| {
+    matches.sort_by(|(a_index, a_score), (b_index, b_score)| {
         b_score.cmp(a_score).then_with(|| {
-            a_app
+            apps[*a_index]
                 .display_name
                 .to_lowercase()
-                .cmp(&b_app.display_name.to_lowercase())
+                .cmp(&apps[*b_index].display_name.to_lowercase())
         })
     });
     matches
@@ -154,10 +156,10 @@ mod tests {
         }
     }
 
-    fn names(matches: &[(AppEntry, i64)]) -> Vec<&str> {
+    fn names<'a>(apps: &'a [AppEntry], matches: &[(usize, i64)]) -> Vec<&'a str> {
         matches
             .iter()
-            .map(|(app, _)| app.display_name.as_str())
+            .map(|(index, _)| apps[*index].display_name.as_str())
             .collect()
     }
 
@@ -167,14 +169,16 @@ mod tests {
 
         let results = filter(&apps, "chr");
 
-        assert_eq!(names(&results), ["Chrome"]);
+        assert_eq!(names(&apps, &results), ["Chrome"]);
     }
 
     #[test]
     fn matching_ignores_case() {
-        let results = filter(&[app("Chrome")], "CHR");
+        let apps = [app("Chrome")];
 
-        assert_eq!(names(&results), ["Chrome"]);
+        let results = filter(&apps, "CHR");
+
+        assert_eq!(names(&apps, &results), ["Chrome"]);
     }
 
     #[test]
@@ -183,12 +187,14 @@ mod tests {
 
         let results = filter(&apps, "计算");
 
-        assert_eq!(names(&results), ["计算器"]);
+        assert_eq!(names(&apps, &results), ["计算器"]);
     }
 
     #[test]
     fn no_match_returns_empty() {
-        let results = filter(&[app("Chrome")], "xyz");
+        let apps = [app("Chrome")];
+
+        let results = filter(&apps, "xyz");
 
         assert!(results.is_empty());
     }
@@ -199,7 +205,7 @@ mod tests {
 
         let results = filter(&apps, "chr");
 
-        assert_eq!(names(&results), ["Chrome", "Catch Her"]);
+        assert_eq!(names(&apps, &results), ["Chrome", "Catch Her"]);
     }
 
     #[test]
@@ -208,7 +214,7 @@ mod tests {
 
         let results = filter(&apps, "ch");
 
-        assert_eq!(names(&results), ["Chrome", "School"]);
+        assert_eq!(names(&apps, &results), ["Chrome", "School"]);
     }
 
     #[test]
@@ -217,7 +223,16 @@ mod tests {
 
         let results = filter(&apps, "al");
 
-        assert_eq!(names(&results), ["Alpha", "Alpine"]);
+        assert_eq!(names(&apps, &results), ["Alpha", "Alpine"]);
+    }
+
+    #[test]
+    fn results_reference_positions_in_the_source_index() {
+        let apps = [app("Chrome"), app("Firefox")];
+
+        let results = filter(&apps, "chr");
+
+        assert_eq!(results[0].0, 0);
     }
 
     #[test]

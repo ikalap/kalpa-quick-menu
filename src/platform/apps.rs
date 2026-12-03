@@ -1,6 +1,6 @@
 //! Enumerates desktop and UWP applications for the core index.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -10,9 +10,11 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile, STGM_READ,
 };
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, REG_SAM_FLAGS, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, REG_EXPAND_SZ,
+    REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+    RegQueryValueExW,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -23,7 +25,6 @@ use windows::Win32::UI::Shell::{
 use windows::core::{GUID, Interface, PCWSTR, PWSTR};
 
 use crate::core::app_index::{AppEntry, AppSource, LaunchTarget};
-use crate::platform::logging::log_line;
 use crate::platform::sort::compare_display_names;
 
 const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x0002_1401_0000_0000_c000_0000_0000_0046);
@@ -95,14 +96,68 @@ fn start_menu_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn collect_shortcuts(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Maximum directory depth walked below a Start Menu root. Real trees are two
+/// or three levels deep; the cap only exists so a pathological link cannot
+/// recurse forever when its real path cannot be canonicalized.
+const MAX_SCAN_DEPTH: usize = 64;
+
+/// A directory listing entry: its path and whether it is a directory.
+type DirEntryInfo = (PathBuf, bool);
+
+fn collect_shortcuts(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    collect_shortcuts_in(root, 0, &mut visited, &mut out, &read_dir);
+    out
+}
+
+fn read_dir(dir: &Path) -> Vec<DirEntryInfo> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_shortcuts(&path, out);
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            let is_dir = path.is_dir();
+            (path, is_dir)
+        })
+        .collect()
+}
+
+/// Walk `dir` recursively, collecting `.lnk` files.
+///
+/// The listing function is a parameter so tests can construct directory cycles
+/// without relying on the ability to create symbolic links. Directories are
+/// identified by their canonical path, and a directory already visited is
+/// skipped: junction points and symlinks can otherwise loop forever.
+fn collect_shortcuts_in(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+    list: &impl Fn(&Path) -> Vec<DirEntryInfo>,
+) {
+    if depth >= MAX_SCAN_DEPTH {
+        log::warn!(
+            "app index: not descending into {}: maximum scan depth reached",
+            dir.display()
+        );
+        return;
+    }
+
+    let identity = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(identity) {
+        log::warn!(
+            "app index: skipping already visited directory {}",
+            dir.display()
+        );
+        return;
+    }
+
+    for (path, is_dir) in list(dir) {
+        if is_dir {
+            collect_shortcuts_in(&path, depth + 1, visited, out, list);
         } else if is_extension(&path, "lnk") {
             out.push(path);
         }
@@ -112,7 +167,7 @@ fn collect_shortcuts(dir: &Path, out: &mut Vec<PathBuf>) {
 fn scan_start_menu(app_paths: &AppPaths) -> Vec<AppEntry> {
     let mut shortcuts = Vec::new();
     for dir in start_menu_dirs() {
-        collect_shortcuts(&dir, &mut shortcuts);
+        shortcuts.extend(collect_shortcuts(&dir));
     }
 
     let mut entries = Vec::new();
@@ -131,10 +186,13 @@ fn scan_start_menu(app_paths: &AppPaths) -> Vec<AppEntry> {
             // Covers folders, .chm, .url and other non-executable targets.
             continue;
         };
+        let display_name = display_name.to_string();
 
         entries.push(AppEntry {
-            display_name: display_name.to_string(),
-            launch: LaunchTarget::Path(target),
+            display_name,
+            // Launch the shortcut itself: the shell then applies the shortcut's
+            // arguments and working directory, exactly like the Start Menu.
+            launch: LaunchTarget::Shortcut { shortcut, target },
             source: AppSource::StartMenu,
         });
     }
@@ -186,23 +244,23 @@ fn scan_uwp() -> Vec<AppEntry> {
 
     unsafe {
         let Ok(desktop) = SHGetDesktopFolder() else {
-            log_line("app index: failed to open the shell desktop folder");
+            log::warn!("app index: failed to open the shell desktop folder");
             return entries;
         };
         let Ok(apps_folder_item) =
             SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
         else {
-            log_line("app index: failed to open FOLDERID_AppsFolder");
+            log::warn!("app index: failed to open FOLDERID_AppsFolder");
             return entries;
         };
         let Ok(apps_folder_pidl) = SHGetIDListFromObject(&apps_folder_item) else {
-            log_line("app index: failed to get the AppsFolder PIDL");
+            log::warn!("app index: failed to get the AppsFolder PIDL");
             return entries;
         };
         let folder: IShellFolder = match desktop.BindToObject(apps_folder_pidl, None::<&IBindCtx>) {
             Ok(folder) => folder,
             Err(_) => {
-                log_line("app index: failed to bind the AppsFolder shell folder");
+                log::warn!("app index: failed to bind the AppsFolder shell folder");
                 CoTaskMemFree(Some(apps_folder_pidl as *const _));
                 return entries;
             }
@@ -215,7 +273,7 @@ fn scan_uwp() -> Vec<AppEntry> {
             &mut enumerator,
         );
         let Some(enumerator) = enumerator.filter(|_| hr.is_ok()) else {
-            log_line("app index: failed to enumerate the AppsFolder");
+            log::warn!("app index: failed to enumerate the AppsFolder");
             CoTaskMemFree(Some(apps_folder_pidl as *const _));
             return entries;
         };
@@ -396,12 +454,77 @@ unsafe fn read_app_path_default(parent: HKEY, subkey: &str) -> Option<PathBuf> {
         return None;
     }
 
-    let value = unsafe { read_reg_sz(key, PCWSTR::null()) };
+    let value = unsafe { read_reg_string(key, PCWSTR::null()) };
     let _ = unsafe { RegCloseKey(key) };
-    value.map(PathBuf::from)
+    let (value_type, value) = value?;
+    resolve_app_path_value(value_type, &value)
 }
 
-unsafe fn read_reg_sz(key: HKEY, value_name: PCWSTR) -> Option<String> {
+/// App Paths stores paths as `REG_SZ` or `REG_EXPAND_SZ`; anything else is not
+/// an application path.
+fn is_app_path_value_type(value_type: REG_VALUE_TYPE) -> bool {
+    value_type == REG_SZ || value_type == REG_EXPAND_SZ
+}
+
+/// Turn a registry App Paths value into a usable executable path.
+///
+/// Expandable values may contain `%VARIABLE%` references; they must be
+/// expanded before the path is validated. Values whose expansion leaves
+/// variables unresolved, or whose file does not exist, are dropped so the
+/// index never contains an entry that cannot launch.
+fn resolve_app_path_value(value_type: REG_VALUE_TYPE, value: &str) -> Option<PathBuf> {
+    if !is_app_path_value_type(value_type) {
+        return None;
+    }
+
+    let expanded = if value_type == REG_EXPAND_SZ {
+        expand_environment(value)?
+    } else {
+        value.to_string()
+    };
+
+    let path = PathBuf::from(expanded);
+    if !is_executable(&path) || !path.is_file() {
+        return None;
+    }
+    Some(path)
+}
+
+/// Expand `%VAR%` references in a registry string.
+///
+/// `ExpandEnvironmentStringsW` leaves unknown variables untouched, so a
+/// remaining `%` means the path could not be fully resolved.
+fn expand_environment(value: &str) -> Option<String> {
+    let source: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let required = unsafe { ExpandEnvironmentStringsW(PCWSTR::from_raw(source.as_ptr()), None) };
+    if required == 0 {
+        return None;
+    }
+
+    let mut buffer = vec![0u16; required as usize];
+    let written = unsafe {
+        ExpandEnvironmentStringsW(
+            PCWSTR::from_raw(source.as_ptr()),
+            Some(buffer.as_mut_slice()),
+        )
+    };
+    if written == 0 || written as usize > buffer.len() {
+        return None;
+    }
+
+    let length = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    let expanded = String::from_utf16_lossy(&buffer[..length]);
+    if expanded.contains('%') {
+        return None;
+    }
+    Some(expanded)
+}
+
+unsafe fn read_reg_string(key: HKEY, value_name: PCWSTR) -> Option<(REG_VALUE_TYPE, String)> {
     let mut value_type = REG_VALUE_TYPE::default();
     let mut size = 0u32;
     if unsafe {
@@ -414,7 +537,7 @@ unsafe fn read_reg_sz(key: HKEY, value_name: PCWSTR) -> Option<String> {
             Some(&mut size),
         )
     } != ERROR_SUCCESS
-        || value_type != REG_SZ
+        || !is_app_path_value_type(value_type)
         || size == 0
     {
         return None;
@@ -431,6 +554,7 @@ unsafe fn read_reg_sz(key: HKEY, value_name: PCWSTR) -> Option<String> {
             Some(&mut size),
         )
     } != ERROR_SUCCESS
+        || !is_app_path_value_type(value_type)
     {
         return None;
     }
@@ -446,9 +570,143 @@ unsafe fn read_reg_sz(key: HKEY, value_name: PCWSTR) -> Option<String> {
     if end == 0 {
         return None;
     }
-    Some(String::from_utf16_lossy(&units[..end]))
+    Some((value_type, String::from_utf16_lossy(&units[..end])))
 }
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Registry::REG_DWORD;
+
+    use super::*;
+
+    fn system_root() -> String {
+        std::env::var("SystemRoot").expect("SystemRoot is set on Windows")
+    }
+
+    #[test]
+    fn shortcut_scan_terminates_when_directories_form_a_cycle() {
+        let root = PathBuf::from(r"C:\virtual\root");
+        let apps = root.join("apps");
+        // `apps` points back at `root`, and the real paths cannot be
+        // canonicalized, so the scan must fall back to the visited set.
+        let list = |dir: &Path| -> Vec<DirEntryInfo> {
+            match dir.to_string_lossy().as_ref() {
+                r"C:\virtual\root" => {
+                    vec![(apps.clone(), true), (root.join("Chrome.lnk"), false)]
+                }
+                r"C:\virtual\root\apps" => {
+                    vec![(root.clone(), true), (apps.join("Tool.lnk"), false)]
+                }
+                _ => Vec::new(),
+            }
+        };
+
+        let mut visited = HashSet::new();
+        let mut out = Vec::new();
+        collect_shortcuts_in(&root, 0, &mut visited, &mut out, &list);
+
+        out.sort();
+        assert_eq!(out, vec![root.join("Chrome.lnk"), apps.join("Tool.lnk")]);
+    }
+
+    #[test]
+    fn collect_shortcuts_walks_real_directories_for_lnk_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kalpa-quick-menu-scan-{}-{stamp}",
+            std::process::id()
+        ));
+        let nested = root.join("Nested");
+        std::fs::create_dir_all(&nested).expect("create test directory");
+        std::fs::write(root.join("Top.lnk"), b"").expect("write shortcut");
+        std::fs::write(nested.join("Child.lnk"), b"").expect("write shortcut");
+        std::fs::write(nested.join("Ignored.url"), b"").expect("write url");
+
+        let mut found = collect_shortcuts(&root);
+        found.sort();
+
+        assert_eq!(found, vec![nested.join("Child.lnk"), root.join("Top.lnk")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shortcut_scan_stops_at_the_depth_limit() {
+        let list = |dir: &Path| -> Vec<DirEntryInfo> {
+            let depth = dir
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|name| name.parse::<usize>().ok())
+                .unwrap_or(0);
+            vec![
+                (dir.join("app.lnk"), false),
+                (dir.join((depth + 1).to_string()), true),
+            ]
+        };
+
+        let root = PathBuf::from("0");
+        let mut visited = HashSet::new();
+        let mut out = Vec::new();
+        collect_shortcuts_in(&root, 0, &mut visited, &mut out, &list);
+
+        assert_eq!(out.len(), MAX_SCAN_DEPTH);
+    }
+
+    #[test]
+    fn expands_environment_variables_in_expand_sz_values() {
+        let expected = PathBuf::from(format!(r"{}\explorer.exe", system_root()));
+
+        let resolved = resolve_app_path_value(REG_EXPAND_SZ, r"%SystemRoot%\explorer.exe");
+
+        assert_eq!(resolved, Some(expected));
+    }
+
+    #[test]
+    fn accepts_plain_sz_paths_without_expansion() {
+        let value = format!(r"{}\explorer.exe", system_root());
+
+        let resolved = resolve_app_path_value(REG_SZ, &value);
+
+        assert_eq!(resolved, Some(PathBuf::from(value)));
+    }
+
+    #[test]
+    fn rejects_values_of_unsupported_registry_types() {
+        let value = format!(r"{}\explorer.exe", system_root());
+
+        assert!(!is_app_path_value_type(REG_DWORD));
+        assert_eq!(resolve_app_path_value(REG_DWORD, &value), None);
+    }
+
+    #[test]
+    fn rejects_expand_sz_values_with_unset_variables() {
+        let resolved =
+            resolve_app_path_value(REG_EXPAND_SZ, r"%KALPA_QUICK_MENU_UNSET_VARIABLE%\app.exe");
+
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn rejects_expand_sz_values_whose_target_does_not_exist() {
+        let resolved = resolve_app_path_value(
+            REG_EXPAND_SZ,
+            r"%SystemRoot%\kalpa-quick-menu-not-an-app.exe",
+        );
+
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn rejects_paths_without_an_executable_extension() {
+        let value = format!(r"{}\notepad.exe.txt", system_root());
+        let resolved = resolve_app_path_value(REG_SZ, &value);
+
+        assert_eq!(resolved, None);
+    }
 }
