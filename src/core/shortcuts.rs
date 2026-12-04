@@ -6,7 +6,7 @@
 //! touches gpui, the Windows API, or the process environment directly, so the
 //! whole parser is testable with fixed inputs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -145,6 +145,75 @@ pub fn decide_toggle(target: &Path, programs: &[RunningProgram]) -> ToggleDecisi
         .expect("at least one window is present");
 
     ToggleDecision::Activate(frontmost.handle)
+}
+
+/// One row of the read-only shortcut reference panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceRow {
+    pub hotkey: Hotkey,
+    pub description: String,
+}
+
+/// One section of the read-only shortcut reference panel, in display order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceSection {
+    /// `None` for a configured group without a `name`; the panel renders the
+    /// rows without a heading.
+    pub title: Option<String>,
+    pub rows: Vec<ReferenceRow>,
+}
+
+/// Heading of the section that always lists the fixed system hotkeys.
+pub const SYSTEM_HOTKEY_SECTION_TITLE: &str = "系统热键";
+
+/// Build the read-only reference panel.
+///
+/// The fixed system hotkeys come first. Configuration groups follow in
+/// declaration order, and within a group the actions keep their declaration
+/// order. Only actions whose hotkey actually registered are shown; a group
+/// left without any registered action is hidden entirely.
+pub fn reference_sections(
+    groups: &[ShortcutGroup],
+    registered: &[Hotkey],
+) -> Vec<ReferenceSection> {
+    let registered: HashSet<Hotkey> = registered.iter().copied().collect();
+
+    let mut sections = vec![ReferenceSection {
+        title: Some(SYSTEM_HOTKEY_SECTION_TITLE.to_string()),
+        rows: vec![
+            ReferenceRow {
+                hotkey: LAUNCHER_HOTKEY,
+                description: "启动器".to_string(),
+            },
+            ReferenceRow {
+                hotkey: REFERENCE_HOTKEY,
+                description: "速查面板".to_string(),
+            },
+        ],
+    }];
+
+    sections.extend(groups.iter().filter_map(|group| {
+        let rows: Vec<ReferenceRow> = group
+            .actions
+            .iter()
+            .filter(|action| registered.contains(&action.hotkey))
+            .map(|action| ReferenceRow {
+                hotkey: action.hotkey,
+                description: action.description.clone(),
+            })
+            .collect();
+
+        if rows.is_empty() {
+            None
+        } else {
+            Some(ReferenceSection {
+                title: group.name.clone(),
+                rows,
+            })
+        }
+    }));
+
+    sections
 }
 
 /// Keys a shortcut may use.
@@ -609,6 +678,87 @@ mod tests {
 
     fn parse_config(input: &str) -> ParsedShortcuts {
         parse(input, env)
+    }
+
+    fn action(hotkey: &str, description: &str) -> ShortcutAction {
+        ShortcutAction {
+            hotkey: Hotkey::parse(hotkey).expect("test hotkey is valid"),
+            kind: ActionKind::Run,
+            path: PathBuf::from(format!(r"C:\Tools\{description}.exe")),
+            args: Vec::new(),
+            cwd: PathBuf::from(r"C:\Tools"),
+            description: description.to_string(),
+        }
+    }
+
+    fn group(name: Option<&str>, actions: Vec<ShortcutAction>) -> ShortcutGroup {
+        ShortcutGroup {
+            name: name.map(str::to_owned),
+            actions,
+        }
+    }
+
+    fn row(hotkey: Hotkey, description: &str) -> ReferenceRow {
+        ReferenceRow {
+            hotkey,
+            description: description.to_string(),
+        }
+    }
+
+    #[test]
+    fn reference_panel_lists_system_hotkeys_then_registered_actions_in_config_order() {
+        let first = action("alt+1", "First");
+        let skipped = action("alt+2", "Skipped");
+        let second = action("alt+3", "Second");
+        let groups = vec![
+            group(Some("Editors"), vec![first.clone(), skipped]),
+            group(None, vec![second.clone()]),
+        ];
+        // Registration order is deliberately different from configuration
+        // order; the panel follows the configuration.
+        let registered = vec![second.hotkey, first.hotkey];
+
+        let sections = reference_sections(&groups, &registered);
+
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[0].title.as_deref(), Some("系统热键"));
+        assert_eq!(
+            sections[0].rows,
+            vec![
+                row(LAUNCHER_HOTKEY, "启动器"),
+                row(REFERENCE_HOTKEY, "速查面板"),
+            ]
+        );
+        assert_eq!(sections[1].title.as_deref(), Some("Editors"));
+        assert_eq!(sections[1].rows, vec![row(first.hotkey, "First")]);
+        assert_eq!(sections[2].title, None);
+        assert_eq!(sections[2].rows, vec![row(second.hotkey, "Second")]);
+    }
+
+    #[test]
+    fn reference_panel_hides_groups_without_registered_actions() {
+        let groups = vec![
+            group(Some("Empty"), Vec::new()),
+            group(Some("Nothing registered"), vec![action("alt+2", "Skipped")]),
+            group(None, vec![action("alt+3", "Shown")]),
+        ];
+        let registered = vec![Hotkey::parse("alt+3").unwrap()];
+
+        let sections = reference_sections(&groups, &registered);
+
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[1].title, None);
+        assert_eq!(sections[1].rows.len(), 1);
+        assert_eq!(sections[1].rows[0].description, "Shown");
+    }
+
+    #[test]
+    fn reference_panel_without_registered_actions_only_shows_system_hotkeys() {
+        let sections = reference_sections(&[], &[]);
+
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title.as_deref(), Some("系统热键"));
+        assert_eq!(sections[0].rows.len(), 2);
     }
 
     #[test]
