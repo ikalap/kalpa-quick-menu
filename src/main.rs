@@ -24,10 +24,10 @@ fn main() -> ExitCode {
 
     let (hotkey_tx, hotkey_rx) = mpsc::unbounded();
     if let Err(error) = platform::hotkey::spawn(hotkey_tx) {
-        log::error!("failed to install the global hotkey hook: {error}");
+        log::error!("failed to register the global hotkey: {error}");
         return ExitCode::FAILURE;
     }
-    log::info!("global Win+Space hotkey hook installed");
+    log::info!("global Alt+Space hotkey registered");
 
     gpui_kit::application()
         .with_quit_mode(gpui_kit::QuitMode::Explicit)

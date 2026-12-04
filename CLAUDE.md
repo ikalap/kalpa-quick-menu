@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-已实现 Win+Space 应用启动器 v1,可作为常驻后台进程运行。全局热键由 `WH_KEYBOARD_LL` 低级键盘钩子识别(系统已占用 `RegisterHotKey` 的 Win+Space),命名互斥量保证单实例。启动器窗口无边框、置顶、居中,每次唤起重建;应用索引合并开始菜单快捷方式与 UWP 应用,去重后按区域感知排序,支持浏览、模糊搜索和启动。应用索引由开始菜单 `.lnk`、`shell:AppsFolder` 与注册表 App Paths 组装。日志写入 `%LOCALAPPDATA%\kalpa-quick-menu\app.log`。当前测试全部通过,`cargo check` 无 warning。
+已实现 Alt+Space 应用启动器 v1,可作为常驻后台进程运行。全局热键通过 `RegisterHotKey` 注册(线程级、`MOD_ALT | MOD_NOREPEAT`),由系统识别后投递 `WM_HOTKEY`,命名互斥量保证单实例。启动器窗口无边框、置顶、居中,每次唤起重建;应用索引合并开始菜单快捷方式与 UWP 应用,去重后按区域感知排序,支持浏览、模糊搜索和启动。应用索引由开始菜单 `.lnk`、`shell:AppsFolder` 与注册表 App Paths 组装。日志写入 `%LOCALAPPDATA%\kalpa-quick-menu\app.log`。当前测试全部通过,`cargo check` 无 warning。
 
 ## 常用命令
 
@@ -22,16 +22,16 @@ cargo clippy             # lint
 
 - **工具链必须 ≥ 1.100**:`gpui-fast-macros 0.1.20` 和 `gpui-pre-macros 0.3.15` 使用了 `str::trim_prefix`(feature `trim_prefix_suffix`),该 API 在 1.100 才稳定。低于 1.100 会报 E0658,且无法用 stable 上的 workaround 绕过(gpui 上游未加 `#![feature]`)。本项目已验证在 rustc 1.100.1 上可编译。
 - 目标平台是 Windows;依赖 `gpui-kit 0.12`(启用 `gpui-fast` feature)与 `windows 0.62`。
-- `Win+Space` 是 Windows 系统默认的输入法切换快捷键,`RegisterHotKey` 会返回 1409,因此使用低级键盘钩子强占该组合。运行期间系统输入法与键盘布局切换会失效(仍可通过任务栏切换),部分安全软件可能拦截钩子。这是 v1 的已知取舍。
+- 不要改回 `WH_KEYBOARD_LL` 低级键盘钩子。旧实现为强占系统默认的 `Win+Space`(输入法切换)而吞掉了和弦的 Win/Space 抬起事件,导致这两个键在系统层面一直处于按下状态,所有依赖它们的快捷键全局失效。`Alt+Space` 不冲突,`RegisterHotKey` 只吞掉注册的组合,不影响其他输入。代价是系统窗口菜单的 `Alt+Space` 被占用,进程退出后恢复。
+- 项目无托盘、无开机自启;运行中的进程只能通过终端中断或任务管理器退出。不要用 `cargo run` 做自动化验证,它会注册全局热键并打开窗口。
 - 仓库提交 `Cargo.lock` 以保证构建可复现;`.gitignore` 只忽略 `/target`。
-- 项目无托盘、无开机自启;运行中的进程只能通过终端中断或任务管理器退出。不要用 `cargo run` 做自动化验证,它会安装全局钩子并打开窗口。
 
 ## 代码结构
 
 分成四层:
 
-- `core`:纯 Rust,无 gpui / Windows 依赖。包含交互状态机(`menu`)、应用索引的合并/去重/排序与维护类条目过滤(`app_index`)、模糊搜索(`search`)、热键识别(`hotkey`)与可见性状态(`visibility`)。测试集中在这些模块。
-- `platform`:Windows 适配层。`apps` 负责开始菜单、AppsFolder 与 App Paths 的扫描和解析,`hotkey` 运行钩子线程,`launch` 调用 ShellExecute,另有 `logging`、`single_instance`、`display`、`sort`。
+- `core`:纯 Rust,无 gpui / Windows 依赖。包含交互状态机(`menu`)、应用索引的合并/去重/排序与维护类条目过滤(`app_index`)、模糊搜索(`search`)与可见性状态(`visibility`)。测试集中在这些模块。
+- `platform`:Windows 适配层。`apps` 负责开始菜单、AppsFolder 与 App Paths 的扫描和解析,`hotkey` 注册 `Alt+Space` 并运行消息循环,`launch` 调用 ShellExecute,另有 `logging`、`single_instance`、`display`、`sort`。
 - `ui`:gpui 窗口、搜索框、列表渲染和事件翻译;把键盘/鼠标事件交给 `core` 的状态机,并执行其返回的效果。
 - `main`:装配顺序为日志初始化 → 单实例检查 → 应用索引扫描 → 热键线程 → gpui 事件循环。单实例检查必须早于索引扫描。
 
