@@ -5,6 +5,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 use crate::core::app_index::{AppEntry, LaunchTarget};
+use crate::core::shortcuts::ShortcutAction;
 
 /// Opens the application with the shell, the same way the Start Menu would.
 ///
@@ -28,6 +29,34 @@ fn launch_argument(target: &LaunchTarget) -> String {
         LaunchTarget::Path(path) => path.to_string_lossy().into_owned(),
         LaunchTarget::Uwp(app_id) => format!(r"shell:AppsFolder\{app_id}"),
     }
+}
+
+/// Runs a configured action directly, without a shell.
+///
+/// The executable path, the argument array and the working directory are
+/// passed to `CreateProcess` by `std::process::Command`; arguments keep their
+/// individual boundaries, so spaces and shell metacharacters are not special.
+pub fn run(action: &ShortcutAction) -> Result<(), String> {
+    log::info!(
+        "running {} ({}) with args {:?} in {}",
+        action.description,
+        action.hotkey,
+        action.args,
+        action.cwd.display()
+    );
+
+    std::process::Command::new(&action.path)
+        .args(&action.args)
+        .current_dir(&action.cwd)
+        .spawn()
+        .map(|_child| ())
+        .map_err(|error| {
+            format!(
+                "failed to start {} for {}: {error}",
+                action.path.display(),
+                action.hotkey
+            )
+        })
 }
 
 fn execute_open(file: &str) -> Result<(), String> {

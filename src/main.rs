@@ -22,8 +22,14 @@ fn main() -> ExitCode {
     let index = platform::load_app_index();
     platform::log_index(&index);
 
+    // Load (and on first start create) config.json before registering hotkeys:
+    // the hotkey thread receives the validated actions once and owns their
+    // id-to-action table for the lifetime of the process.
+    let shortcuts = platform::load_shortcuts();
+    let custom_actions: Vec<_> = shortcuts.actions().cloned().collect();
+
     let (hotkey_tx, hotkey_rx) = mpsc::unbounded();
-    if let Err(error) = platform::hotkey::spawn(hotkey_tx) {
+    if let Err(error) = platform::hotkey::spawn(hotkey_tx, custom_actions) {
         log::error!("failed to register the global hotkey: {error}");
         return ExitCode::FAILURE;
     }
