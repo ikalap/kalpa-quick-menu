@@ -401,6 +401,13 @@ impl ReferenceController {
         }
     }
 
+    /// Replace the panel content after a configuration reload. An open panel
+    /// observes this entity, so it repaints with the new sections immediately.
+    fn set_sections(&mut self, sections: Vec<ReferenceSection>, cx: &mut Context<Self>) {
+        self.sections = Arc::from(sections.into_boxed_slice());
+        cx.notify();
+    }
+
     fn handle_hotkey(&mut self, cx: &mut Context<Self>) {
         // Same reconciliation as the launcher: the platform can destroy the
         // window without notifying this controller, so trust the live handle
@@ -486,6 +493,7 @@ struct ReferenceView {
     controller: Entity<ReferenceController>,
     sections: Arc<[ReferenceSection]>,
     _activation_subscription: Subscription,
+    _sections_subscription: Subscription,
     /// Close on deactivation only after the window has been active at least
     /// once, so it cannot dismiss itself while it is still coming up.
     was_active: bool,
@@ -519,11 +527,19 @@ impl ReferenceView {
             true
         });
 
+        // A hot reload can land while the panel is open; repaint from the
+        // controller's latest sections instead of the snapshot taken at open.
+        let sections_subscription = cx.observe(&controller, |this, controller, cx| {
+            this.sections = controller.read(cx).sections.clone();
+            cx.notify();
+        });
+
         Self {
             focus,
             controller,
             sections,
             _activation_subscription: activation,
+            _sections_subscription: sections_subscription,
             was_active,
         }
     }
@@ -645,6 +661,10 @@ pub fn install(
                 }
                 HotkeyMessage::ToggleReference => {
                     reference_controller.update(cx, |controller, cx| controller.handle_hotkey(cx));
+                }
+                HotkeyMessage::Reloaded(sections) => {
+                    reference_controller
+                        .update(cx, |controller, cx| controller.set_sections(sections, cx));
                 }
                 HotkeyMessage::Run(action) => {
                     if let Err(error) = launch::run(&action) {

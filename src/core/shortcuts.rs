@@ -60,7 +60,22 @@ impl ParsedShortcuts {
     pub fn actions(&self) -> impl Iterator<Item = &ShortcutAction> {
         self.groups.iter().flat_map(|group| &group.actions)
     }
+
+    /// Whether this result may replace the active configuration on a reload.
+    ///
+    /// A document-level error means the file could not be interpreted at all
+    /// (malformed JSON, missing `groups`). Per-entry errors do not: the other
+    /// entries remain usable, so the file is still applied.
+    pub fn can_replace(&self) -> bool {
+        !self
+            .errors
+            .iter()
+            .any(|error| error.location == DOCUMENT_LOCATION)
+    }
 }
+
+/// JSON location reported for problems with the document as a whole.
+pub const DOCUMENT_LOCATION: &str = "config";
 
 /// A visible top-level window owned by a running program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,7 +433,7 @@ pub fn parse(input: &str, resolve_env: impl Fn(&str) -> Option<String>) -> Parse
         Ok(document) => document,
         Err(error) => {
             parsed.errors.push(ConfigError {
-                location: "config".to_string(),
+                location: DOCUMENT_LOCATION.to_string(),
                 message: format!("invalid JSON: {error}"),
             });
             return parsed;
@@ -427,14 +442,14 @@ pub fn parse(input: &str, resolve_env: impl Fn(&str) -> Option<String>) -> Parse
 
     let Some(groups) = document.get("groups") else {
         parsed.errors.push(ConfigError {
-            location: "config".to_string(),
+            location: DOCUMENT_LOCATION.to_string(),
             message: "missing \"groups\" array".to_string(),
         });
         return parsed;
     };
     let Some(groups) = groups.as_array() else {
         parsed.errors.push(ConfigError {
-            location: "config".to_string(),
+            location: DOCUMENT_LOCATION.to_string(),
             message: "\"groups\" must be an array".to_string(),
         });
         return parsed;
@@ -961,6 +976,47 @@ mod tests {
         let parsed = parse_config("{ not json");
         assert_eq!(parsed.errors.len(), 1);
         assert!(parsed.actions().next().is_none());
+    }
+
+    #[test]
+    fn a_valid_document_can_replace_the_active_configuration() {
+        assert!(parse_config(r#"{"groups":[]}"#).can_replace());
+        assert!(
+            parse_config(
+                r#"{"groups":[{"actions":[
+                    {"hotkey":"alt+x","type":"run","path":"C:\\Tools\\x.exe"}
+                ]}]}"#
+            )
+            .can_replace()
+        );
+    }
+
+    #[test]
+    fn a_document_without_a_usable_groups_array_cannot_replace_the_configuration() {
+        for input in ["{ not json", "{}", r#"{"groups":"nope"}"#] {
+            let parsed = parse_config(input);
+            assert!(
+                !parsed.can_replace(),
+                "{input:?} must not replace the active configuration: {:?}",
+                parsed.errors
+            );
+        }
+    }
+
+    #[test]
+    fn per_entry_errors_still_allow_replacement() {
+        // Editing one action badly must not freeze the hotkeys that still
+        // parse; only an unusable document keeps the previous configuration.
+        let parsed = parse_config(
+            r#"{"groups":[{"actions":[
+                {"hotkey":"alt+a","type":"run","path":"relative.exe"},
+                {"hotkey":"alt+b","type":"run","path":"C:\\Tools\\b.exe"}
+            ]}]}"#,
+        );
+
+        assert_eq!(parsed.errors.len(), 1, "{:?}", parsed.errors);
+        assert_eq!(parsed.actions().count(), 1);
+        assert!(parsed.can_replace());
     }
 
     #[test]
