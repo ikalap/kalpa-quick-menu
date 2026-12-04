@@ -382,9 +382,15 @@ pub fn install(cx: &mut App, mut hotkeys: UnboundedReceiver<HotkeyMessage>, apps
 
     cx.spawn(async move |cx| {
         while let Some(message) = hotkeys.next().await {
-            let HotkeyMessage::Toggle = message;
-            let _ = cx.update(|cx| {
-                controller.update(cx, |controller, cx| controller.handle_hotkey(cx));
+            cx.update(|cx| match message {
+                HotkeyMessage::Toggle => {
+                    controller.update(cx, |controller, cx| controller.handle_hotkey(cx));
+                }
+                HotkeyMessage::Run(action) => {
+                    if let Err(error) = launch::run(&action) {
+                        log::error!("shortcut {} failed: {error}", action.hotkey);
+                    }
+                }
             });
         }
     })
