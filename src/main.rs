@@ -23,9 +23,9 @@ fn main() -> ExitCode {
     let index = platform::load_app_index();
     platform::log_index(&index);
 
-    // Load (and on first start create) config.json before registering hotkeys:
-    // the hotkey thread receives the validated actions once and owns their
-    // id-to-action table for the lifetime of the process.
+    // Load (and on first start create) config.json before registering hotkeys.
+    // The hotkey thread owns the id-to-action table and refreshes it itself
+    // when the file changes, so this snapshot is only the initial state.
     let shortcuts = platform::load_shortcuts();
     let custom_actions: Vec<_> = shortcuts.actions().cloned().collect();
 

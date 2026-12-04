@@ -8,6 +8,12 @@
 //! runs while gpui owns the main thread.
 //!
 //! `MOD_NOREPEAT` gives every chord the "long press fires once" behavior.
+//!
+//! The message loop also owns a `WM_TIMER` that polls `config.json`'s mtime.
+//! When a change settles, the thread unregisters the previous custom ids,
+//! registers the new configuration in its place, and reports the fresh
+//! reference-panel sections to the UI thread. `Alt+Space` and `Alt+K` are
+//! registered once and never touched by a reload.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -19,10 +25,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
+    DispatchMessageW, GetMessageW, KillTimer, MSG, SetTimer, TranslateMessage, WM_HOTKEY, WM_TIMER,
 };
 
-use crate::core::shortcuts::{ActionKind, Hotkey, HotkeyKey, REFERENCE_HOTKEY, ShortcutAction};
+use crate::core::shortcuts::{
+    ActionKind, Hotkey, HotkeyKey, REFERENCE_HOTKEY, ReferenceSection, ShortcutAction,
+    reference_sections,
+};
+use crate::platform::config::{self, ConfigWatch, ReloadDecision, ReloadRejected, RuntimeConfig};
 
 /// A message for the launcher thread.
 #[derive(Debug, Clone)]
@@ -33,6 +43,9 @@ pub enum HotkeyMessage {
     ToggleReference,
     /// A configured `run` action fired.
     Run(ShortcutAction),
+    /// The configuration was reloaded; these are the panel sections for the
+    /// actions that are now registered.
+    Reloaded(Vec<ReferenceSection>),
 }
 
 /// Identifier reserved for `Alt+Space`.
@@ -42,6 +55,8 @@ const REFERENCE_HOTKEY_ID: i32 = 2;
 /// First identifier used by configured actions. Application-defined hotkey ids
 /// must stay below `0xBFFF`.
 const CUSTOM_HOTKEY_ID_BASE: i32 = 0x100;
+/// Thread timer that polls the configuration file.
+const CONFIG_WATCH_TIMER_ID: usize = 1;
 
 struct RegisteredHotkey {
     id: i32,
@@ -65,17 +80,20 @@ pub fn spawn(
 
     std::thread::Builder::new()
         .name("kalpa-quick-menu-hotkey".to_owned())
-        .spawn(move || match register(&actions) {
-            Ok(registered) => {
-                let actions = registered
-                    .iter()
-                    .map(|entry| entry.action.clone())
-                    .collect();
-                let _ = ready_tx.send(Ok(actions));
-                pump_messages(sender, registered);
-            }
-            Err(error) => {
-                let _ = ready_tx.send(Err(error));
+        .spawn(move || {
+            let config_watch = config::config_path().map(ConfigWatch::new);
+            match register(&actions) {
+                Ok(registered) => {
+                    let actions = registered
+                        .iter()
+                        .map(|entry| entry.action.clone())
+                        .collect();
+                    let _ = ready_tx.send(Ok(actions));
+                    pump_messages(sender, registered, config_watch);
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                }
             }
         })
         .map_err(|error| format!("failed to spawn the hotkey thread: {error}"))?;
@@ -89,6 +107,12 @@ pub fn spawn(
 }
 
 fn register(actions: &[ShortcutAction]) -> Result<Vec<RegisteredHotkey>, String> {
+    register_system_hotkeys()?;
+    Ok(register_custom_hotkeys(actions))
+}
+
+/// Register the two fixed hotkeys exactly once. A reload never touches them.
+fn register_system_hotkeys() -> Result<(), String> {
     unsafe {
         RegisterHotKey(
             None,
@@ -116,6 +140,10 @@ fn register(actions: &[ShortcutAction]) -> Result<Vec<RegisteredHotkey>, String>
         }
     }
 
+    Ok(())
+}
+
+fn register_custom_hotkeys(actions: &[ShortcutAction]) -> Vec<RegisteredHotkey> {
     let mut registered = Vec::new();
     for (index, action) in actions.iter().enumerate() {
         // Reserved chords are normally rejected by the parser already; keep
@@ -157,8 +185,7 @@ fn register(actions: &[ShortcutAction]) -> Result<Vec<RegisteredHotkey>, String>
             ),
         }
     }
-
-    Ok(registered)
+    registered
 }
 
 fn modifiers(hotkey: Hotkey) -> HOT_KEY_MODIFIERS {
@@ -202,7 +229,24 @@ fn virtual_key(key: HotkeyKey) -> u32 {
     }
 }
 
-fn pump_messages(sender: UnboundedSender<HotkeyMessage>, registered: Vec<RegisteredHotkey>) {
+fn pump_messages(
+    sender: UnboundedSender<HotkeyMessage>,
+    mut registered: Vec<RegisteredHotkey>,
+    mut config_watch: Option<ConfigWatch>,
+) {
+    let timer_id = config_watch.as_ref().map(|_| unsafe {
+        SetTimer(
+            None,
+            CONFIG_WATCH_TIMER_ID,
+            config::WATCH_POLL_INTERVAL.as_millis() as u32,
+            None,
+        )
+    });
+    let timer_id = timer_id.filter(|id| *id != 0);
+    if config_watch.is_some() && timer_id.is_none() {
+        log::warn!("could not start the shortcut config watcher; changes require a restart");
+    }
+
     unsafe {
         let mut message = MSG::default();
         loop {
@@ -217,6 +261,20 @@ fn pump_messages(sender: UnboundedSender<HotkeyMessage>, registered: Vec<Registe
             if result.0 == 0 {
                 break;
             }
+
+            // A thread timer posts WM_TIMER with a null window; handling it
+            // before the window dispatch keeps the poll purely ours.
+            if message.message == WM_TIMER
+                && let Some(id) = timer_id
+                && message.wParam.0 == id
+            {
+                let changed = config_watch.as_mut().is_some_and(ConfigWatch::poll);
+                if changed && let Some(watch) = config_watch.as_ref() {
+                    reload_config(&sender, &mut registered, watch);
+                }
+                continue;
+            }
+
             if message.message == WM_HOTKEY {
                 let id = message.wParam.0 as i32;
                 if id == LAUNCHER_HOTKEY_ID {
@@ -246,12 +304,70 @@ fn pump_messages(sender: UnboundedSender<HotkeyMessage>, registered: Vec<Registe
             DispatchMessageW(&message);
         }
 
+        if let Some(id) = timer_id {
+            let _ = KillTimer(None, id);
+        }
         let _ = UnregisterHotKey(None, LAUNCHER_HOTKEY_ID);
         let _ = UnregisterHotKey(None, REFERENCE_HOTKEY_ID);
         for entry in &registered {
             let _ = UnregisterHotKey(None, entry.id);
         }
     }
+}
+
+/// Apply one settled configuration change.
+///
+/// A missing file means "no custom hotkeys" and is never recreated. A document
+/// that cannot be parsed keeps the previous configuration and hotkeys active;
+/// per-entry errors still replace it, dropping only the broken entries.
+fn reload_config(
+    sender: &UnboundedSender<HotkeyMessage>,
+    registered: &mut Vec<RegisteredHotkey>,
+    watch: &ConfigWatch,
+) {
+    let runtime = watch.read();
+    let deleted = matches!(runtime, RuntimeConfig::Missing);
+    let parsed = match config::decide_reload(runtime) {
+        ReloadDecision::Apply(parsed) => parsed,
+        ReloadDecision::Keep { reason } => {
+            match reason {
+                ReloadRejected::Unreadable(error) => log::warn!(
+                    "could not read the shortcut config ({error}); keeping the previous shortcuts"
+                ),
+                ReloadRejected::InvalidDocument => log::warn!(
+                    "shortcut config is not a valid document; keeping the previous shortcuts"
+                ),
+            }
+            return;
+        }
+    };
+
+    for error in &parsed.errors {
+        log::warn!("shortcut config {}: {}", error.location, error.message);
+    }
+    if deleted {
+        log::info!("shortcut config deleted; unregistering all custom shortcuts");
+    }
+
+    // Unregister every previous custom id before registering the new set, so
+    // ids are neither leaked nor duplicated and a hotkey released by the old
+    // configuration can be claimed by the new one.
+    for entry in registered.drain(..) {
+        unsafe {
+            let _ = UnregisterHotKey(None, entry.id);
+        }
+    }
+
+    let actions: Vec<ShortcutAction> = parsed.actions().cloned().collect();
+    *registered = register_custom_hotkeys(&actions);
+
+    let hotkeys: Vec<Hotkey> = registered.iter().map(|entry| entry.action.hotkey).collect();
+    let sections = reference_sections(&parsed.groups, &hotkeys);
+    log::info!(
+        "shortcut config reloaded: {} custom shortcut(s) active",
+        registered.len()
+    );
+    let _ = sender.unbounded_send(HotkeyMessage::Reloaded(sections));
 }
 
 #[cfg(test)]
