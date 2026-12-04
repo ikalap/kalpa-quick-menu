@@ -17,8 +17,7 @@ use serde_json::Value;
 pub enum ActionKind {
     /// Start a new process every time.
     Run,
-    /// Focus, minimize or start the program. Parsed for forward compatibility
-    /// but not executed by this ticket.
+    /// Focus, minimize or start the program identified by its executable path.
     RunToggle,
 }
 
@@ -61,6 +60,91 @@ impl ParsedShortcuts {
     pub fn actions(&self) -> impl Iterator<Item = &ShortcutAction> {
         self.groups.iter().flat_map(|group| &group.actions)
     }
+}
+
+/// A visible top-level window owned by a running program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramWindow {
+    /// Opaque native window handle. The core only compares and returns it.
+    pub handle: isize,
+    /// Position in the desktop Z order: lower values are closer to the front.
+    pub z_order: u32,
+    /// Whether the window is currently minimized.
+    pub minimized: bool,
+}
+
+/// One running process and the visible top-level windows it owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProgram {
+    /// Executable image path as reported by the operating system.
+    pub image_path: PathBuf,
+    /// Visible top-level windows; `z_order` decides the front-to-back order.
+    pub windows: Vec<ProgramWindow>,
+    /// Whether this process owns the window that currently has the foreground.
+    pub foreground: bool,
+}
+
+/// What a `run-toggle` press should do with the program it identifies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToggleDecision {
+    /// The program is not running; start it like a `run` action.
+    Launch,
+    /// The program is in the foreground; minimize these visible windows.
+    Minimize(Vec<isize>),
+    /// The program is in the background; restore and foreground this window.
+    Activate(isize),
+    /// The program is running without visible windows (for example a tray
+    /// application); leave it alone.
+    DoNothing,
+}
+
+/// Compare executable paths the way `run-toggle` identifies a program:
+/// case-insensitively, treating `/` and `\` as the same separator.
+pub fn normalize_exe_path(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// Whether two paths identify the same executable for `run-toggle`.
+pub fn same_executable(left: &Path, right: &Path) -> bool {
+    normalize_exe_path(left) == normalize_exe_path(right)
+}
+
+/// Decide what a `run-toggle` press should do.
+///
+/// Program identity is the executable path only, so a program started from
+/// the desktop or another launcher is recognized just the same. When several
+/// instances or windows match, activation prefers the frontmost window that
+/// is not minimized and falls back to the frontmost minimized window.
+pub fn decide_toggle(target: &Path, programs: &[RunningProgram]) -> ToggleDecision {
+    let matching: Vec<&RunningProgram> = programs
+        .iter()
+        .filter(|program| same_executable(&program.image_path, target))
+        .collect();
+
+    if matching.is_empty() {
+        return ToggleDecision::Launch;
+    }
+
+    let windows: Vec<&ProgramWindow> = matching
+        .iter()
+        .flat_map(|program| &program.windows)
+        .collect();
+    if windows.is_empty() {
+        return ToggleDecision::DoNothing;
+    }
+
+    if matching.iter().any(|program| program.foreground) {
+        return ToggleDecision::Minimize(windows.iter().map(|window| window.handle).collect());
+    }
+
+    let frontmost = windows
+        .iter()
+        .filter(|window| !window.minimized)
+        .min_by_key(|window| window.z_order)
+        .or_else(|| windows.iter().min_by_key(|window| window.z_order))
+        .expect("at least one window is present");
+
+    ToggleDecision::Activate(frontmost.handle)
 }
 
 /// Keys a shortcut may use.
@@ -755,5 +839,138 @@ mod tests {
     fn absolute_check_is_windows_aware() {
         assert!(is_absolute(Path::new(r"C:\Tools\app.exe")));
         assert!(!is_absolute(Path::new(r"Tools\app.exe")));
+    }
+
+    fn window(handle: isize, z_order: u32, minimized: bool) -> ProgramWindow {
+        ProgramWindow {
+            handle,
+            z_order,
+            minimized,
+        }
+    }
+
+    fn running(path: &str, foreground: bool, windows: Vec<ProgramWindow>) -> RunningProgram {
+        RunningProgram {
+            image_path: PathBuf::from(path),
+            windows,
+            foreground,
+        }
+    }
+
+    #[test]
+    fn run_toggle_launches_a_program_that_is_not_running() {
+        let target = Path::new(r"C:\Tools\app.exe");
+
+        assert_eq!(decide_toggle(target, &[]), ToggleDecision::Launch);
+
+        let unrelated = running(r"C:\Tools\other.exe", true, vec![window(1, 0, false)]);
+        assert_eq!(decide_toggle(target, &[unrelated]), ToggleDecision::Launch);
+    }
+
+    #[test]
+    fn run_toggle_minimizes_every_visible_window_when_the_program_is_in_front() {
+        let target = Path::new(r"C:\Tools\app.exe");
+        let programs = vec![
+            running(
+                r"C:\Tools\app.exe",
+                true,
+                vec![window(10, 0, false), window(11, 1, false)],
+            ),
+            running(r"C:\Tools\app.exe", false, vec![window(12, 2, true)]),
+            running(r"C:\Tools\other.exe", true, vec![window(99, 3, false)]),
+        ];
+
+        assert_eq!(
+            decide_toggle(target, &programs),
+            ToggleDecision::Minimize(vec![10, 11, 12])
+        );
+    }
+
+    #[test]
+    fn run_toggle_activates_the_frontmost_window_when_the_program_is_in_the_background() {
+        let target = Path::new(r"C:\Tools\app.exe");
+        let programs = vec![
+            running(
+                r"C:\Tools\app.exe",
+                false,
+                vec![window(20, 5, false), window(21, 2, false)],
+            ),
+            running(r"C:\Tools\app.exe", false, vec![window(22, 7, false)]),
+            running(r"C:\Tools\other.exe", true, vec![window(99, 0, false)]),
+        ];
+
+        assert_eq!(
+            decide_toggle(target, &programs),
+            ToggleDecision::Activate(21)
+        );
+    }
+
+    #[test]
+    fn run_toggle_restores_a_minimized_program() {
+        let target = Path::new(r"C:\Tools\app.exe");
+        let programs = vec![running(
+            r"C:\Tools\app.exe",
+            false,
+            vec![window(30, 1, true)],
+        )];
+
+        assert_eq!(
+            decide_toggle(target, &programs),
+            ToggleDecision::Activate(30)
+        );
+    }
+
+    #[test]
+    fn run_toggle_prefers_a_visible_window_over_a_minimized_one() {
+        let target = Path::new(r"C:\Tools\app.exe");
+        let programs = vec![running(
+            r"C:\Tools\app.exe",
+            false,
+            vec![window(40, 0, true), window(41, 3, false)],
+        )];
+
+        assert_eq!(
+            decide_toggle(target, &programs),
+            ToggleDecision::Activate(41)
+        );
+    }
+
+    #[test]
+    fn run_toggle_does_nothing_when_the_process_has_no_visible_windows() {
+        let target = Path::new(r"C:\Tools\app.exe");
+        let tray = running(r"C:\Tools\app.exe", false, Vec::new());
+
+        assert_eq!(decide_toggle(target, &[tray]), ToggleDecision::DoNothing);
+    }
+
+    #[test]
+    fn executable_paths_are_compared_case_insensitively_and_across_separators() {
+        assert_eq!(
+            normalize_exe_path(Path::new(r"C:\Tools\App.EXE")),
+            r"c:\tools\app.exe"
+        );
+        assert_eq!(
+            normalize_exe_path(Path::new("C:/Tools/App.exe")),
+            r"c:\tools\app.exe"
+        );
+        assert!(same_executable(
+            Path::new("C:/Tools/App.exe"),
+            Path::new(r"c:\tools\app.EXE")
+        ));
+        assert!(!same_executable(
+            Path::new(r"C:\Tools\app.exe"),
+            Path::new(r"C:\Tools\other.exe")
+        ));
+    }
+
+    #[test]
+    fn run_toggle_recognizes_a_program_started_outside_the_launcher_by_path() {
+        let target = Path::new("C:/Tools/App.exe");
+        let from_desktop = running(r"c:\TOOLS\app.EXE", false, vec![window(50, 4, false)]);
+
+        assert_eq!(
+            decide_toggle(target, &[from_desktop]),
+            ToggleDecision::Activate(50)
+        );
     }
 }
