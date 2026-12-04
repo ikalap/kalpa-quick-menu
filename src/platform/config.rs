@@ -97,7 +97,7 @@ pub const SAMPLE_CONFIG: &str = r#"{
     "示例: alt+k, ctrl+shift+f5",
     "groups: 顶层数组, 顺序即速查面板的展示顺序. group.name 可选; group.actions 为动作数组.",
     "action.hotkey: 必填, 全局热键.",
-    "action.type: 必填. run 每次触发启动新进程; run-toggle 合法但当前版本暂不支持.",
+    "action.type: 必填. run 每次触发启动新进程; run-toggle 按 exe 路径识别已运行的程序, 前台时最小化, 否则恢复到前台, 未运行时启动.",
     "action.path: 必填, exe 的绝对路径, 支持 %VAR% 环境变量.",
     "action.args: 可选, 字符串数组, 逐项传递, 不经过 shell.",
     "action.cwd: 可选, 工作目录的绝对路径, 支持 %VAR%; 省略时使用 exe 所在目录.",

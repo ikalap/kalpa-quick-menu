@@ -130,15 +130,6 @@ fn register(actions: &[ShortcutAction]) -> Result<Vec<RegisteredHotkey>, String>
             continue;
         }
 
-        if action.kind != ActionKind::Run {
-            log::warn!(
-                "shortcut {} ({}) is a run-toggle action, which is not supported yet; skipping",
-                action.hotkey,
-                action.description
-            );
-            continue;
-        }
-
         let id = CUSTOM_HOTKEY_ID_BASE + index as i32;
         match unsafe {
             RegisterHotKey(
@@ -233,7 +224,22 @@ fn pump_messages(sender: UnboundedSender<HotkeyMessage>, registered: Vec<Registe
                 } else if id == REFERENCE_HOTKEY_ID {
                     let _ = sender.unbounded_send(HotkeyMessage::ToggleReference);
                 } else if let Some(entry) = registered.iter().find(|entry| entry.id == id) {
-                    let _ = sender.unbounded_send(HotkeyMessage::Run(entry.action.clone()));
+                    match entry.action.kind {
+                        // `run` keeps its existing path through the UI thread.
+                        ActionKind::Run => {
+                            let _ = sender.unbounded_send(HotkeyMessage::Run(entry.action.clone()));
+                        }
+                        // `run-toggle` needs the activation right that comes with
+                        // handling `WM_HOTKEY`, so it runs on this thread.
+                        ActionKind::RunToggle => {
+                            if let Err(error) = crate::platform::toggle::execute(&entry.action) {
+                                log::error!(
+                                    "run-toggle shortcut {} failed: {error}",
+                                    entry.action.hotkey
+                                );
+                            }
+                        }
+                    }
                 }
             }
             let _ = TranslateMessage(&message);
