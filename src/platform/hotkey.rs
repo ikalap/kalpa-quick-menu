@@ -1,10 +1,11 @@
 //! Global hotkeys registered with `RegisterHotKey`.
 //!
-//! `Alt+Space` toggles the launcher and is mandatory. Every supported custom
-//! action from the configuration gets its own id; a registration failure only
-//! skips that action. The OS recognizes the chords and posts `WM_HOTKEY` to
-//! this thread's queue, so the registration lives on a dedicated thread whose
-//! message loop runs while gpui owns the main thread.
+//! `Alt+Space` toggles the launcher and is mandatory; `Alt+K` toggles the
+//! read-only reference panel. Every supported custom action from the
+//! configuration gets its own id; a registration failure only skips that
+//! action. The OS recognizes the chords and posts `WM_HOTKEY` to this thread's
+//! queue, so the registration lives on a dedicated thread whose message loop
+//! runs while gpui owns the main thread.
 //!
 //! `MOD_NOREPEAT` gives every chord the "long press fires once" behavior.
 
@@ -21,19 +22,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
 };
 
-use crate::core::shortcuts::{ActionKind, Hotkey, HotkeyKey, ShortcutAction};
+use crate::core::shortcuts::{ActionKind, Hotkey, HotkeyKey, REFERENCE_HOTKEY, ShortcutAction};
 
 /// A message for the launcher thread.
 #[derive(Debug, Clone)]
 pub enum HotkeyMessage {
     /// `Alt+Space`: show or hide the launcher.
     Toggle,
+    /// `Alt+K`: show or hide the read-only reference panel.
+    ToggleReference,
     /// A configured `run` action fired.
     Run(ShortcutAction),
 }
 
 /// Identifier reserved for `Alt+Space`.
 const LAUNCHER_HOTKEY_ID: i32 = 1;
+/// Identifier reserved for `Alt+K`.
+const REFERENCE_HOTKEY_ID: i32 = 2;
 /// First identifier used by configured actions. Application-defined hotkey ids
 /// must stay below `0xBFFF`.
 const CUSTOM_HOTKEY_ID_BASE: i32 = 0x100;
@@ -43,23 +48,30 @@ struct RegisteredHotkey {
     action: ShortcutAction,
 }
 
-/// Register the mandatory launcher hotkey plus every configured action on a
-/// dedicated thread and start its message loop.
+/// Register the mandatory launcher hotkey, the fixed reference-panel hotkey,
+/// and every configured action on a dedicated thread, then start its message
+/// loop.
 ///
 /// Returns only after the thread reports whether `Alt+Space` registration
 /// succeeded, so a failure can terminate the process with a non-zero status.
+/// On success the returned actions are exactly the custom actions that
+/// registered, in configuration order; the reference panel shows only those.
 /// Individual custom action failures are logged and skipped by the thread.
 pub fn spawn(
     sender: UnboundedSender<HotkeyMessage>,
     actions: Vec<ShortcutAction>,
-) -> Result<(), String> {
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+) -> Result<Vec<ShortcutAction>, String> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<ShortcutAction>, String>>();
 
     std::thread::Builder::new()
         .name("kalpa-quick-menu-hotkey".to_owned())
         .spawn(move || match register(&actions) {
             Ok(registered) => {
-                let _ = ready_tx.send(Ok(()));
+                let actions = registered
+                    .iter()
+                    .map(|entry| entry.action.clone())
+                    .collect();
+                let _ = ready_tx.send(Ok(actions));
                 pump_messages(sender, registered);
             }
             Err(error) => {
@@ -86,9 +98,38 @@ fn register(actions: &[ShortcutAction]) -> Result<Vec<RegisteredHotkey>, String>
         )
         .map_err(|error| format!("RegisterHotKey(Alt+Space) failed: {error}"))?;
     }
+    log::info!("global Alt+Space hotkey registered");
+
+    // The reference panel is useful but not essential: if another program
+    // already owns Alt+K, the launcher must keep working without it.
+    match unsafe {
+        RegisterHotKey(
+            None,
+            REFERENCE_HOTKEY_ID,
+            modifiers(REFERENCE_HOTKEY),
+            virtual_key(REFERENCE_HOTKEY.key),
+        )
+    } {
+        Ok(()) => log::info!("global Alt+K hotkey registered"),
+        Err(error) => {
+            log::error!("RegisterHotKey(Alt+K) failed: {error}; the reference panel will not open")
+        }
+    }
 
     let mut registered = Vec::new();
     for (index, action) in actions.iter().enumerate() {
+        // Reserved chords are normally rejected by the parser already; keep
+        // the registration layer defensive so a future parser change cannot
+        // steal Alt+Space or Alt+K from the launcher.
+        if action.hotkey.is_reserved_system_hotkey() {
+            log::warn!(
+                "shortcut {} is a fixed system hotkey; skipping {}",
+                action.hotkey,
+                action.description
+            );
+            continue;
+        }
+
         if action.kind != ActionKind::Run {
             log::warn!(
                 "shortcut {} ({}) is a run-toggle action, which is not supported yet; skipping",
@@ -189,6 +230,8 @@ fn pump_messages(sender: UnboundedSender<HotkeyMessage>, registered: Vec<Registe
                 let id = message.wParam.0 as i32;
                 if id == LAUNCHER_HOTKEY_ID {
                     let _ = sender.unbounded_send(HotkeyMessage::Toggle);
+                } else if id == REFERENCE_HOTKEY_ID {
+                    let _ = sender.unbounded_send(HotkeyMessage::ToggleReference);
                 } else if let Some(entry) = registered.iter().find(|entry| entry.id == id) {
                     let _ = sender.unbounded_send(HotkeyMessage::Run(entry.action.clone()));
                 }
@@ -198,6 +241,7 @@ fn pump_messages(sender: UnboundedSender<HotkeyMessage>, registered: Vec<Registe
         }
 
         let _ = UnregisterHotKey(None, LAUNCHER_HOTKEY_ID);
+        let _ = UnregisterHotKey(None, REFERENCE_HOTKEY_ID);
         for entry in &registered {
             let _ = UnregisterHotKey(None, entry.id);
         }
