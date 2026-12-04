@@ -12,20 +12,24 @@ use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, WindowBounds, WindowKind, WindowOptions, div,
-    px, size, uniform_list,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollStrategy,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
+    WindowBounds, WindowKind, WindowOptions, div, px, size, uniform_list,
 };
 
 use kalpa_quick_menu::core::app_index::AppEntry;
 use kalpa_quick_menu::core::menu::{Effect, Event, MenuState, Mode};
+use kalpa_quick_menu::core::shortcuts::ReferenceSection;
 use kalpa_quick_menu::core::visibility::{LauncherVisibility, VisibilityAction};
 use kalpa_quick_menu::platform::{hotkey::HotkeyMessage, launch};
 
 const LAUNCHER_WIDTH: f32 = 680.;
 const LAUNCHER_HEIGHT: f32 = 420.;
 const ROW_HEIGHT: f32 = 36.;
+const REFERENCE_WIDTH: f32 = 520.;
+const REFERENCE_HEIGHT: f32 = 560.;
+const REFERENCE_ROW_HEIGHT: f32 = 30.;
 
 /// Owns the launcher window and decides whether a hotkey press opens or closes
 /// it. The window itself is destroyed on close, so every activation starts from
@@ -376,15 +380,271 @@ impl Render for LauncherView {
     }
 }
 
+/// Owns the read-only reference panel window and decides whether an `Alt+K`
+/// press opens or closes it.
+///
+/// The panel is deliberately independent of [`LauncherController`]: it has its
+/// own visibility state, window handle, and lifecycle, so opening or closing
+/// one never changes the other.
+pub struct ReferenceController {
+    visibility: LauncherVisibility,
+    sections: Arc<[ReferenceSection]>,
+    window: Option<AnyWindowHandle>,
+}
+
+impl ReferenceController {
+    fn new(_cx: &mut Context<Self>, sections: Arc<[ReferenceSection]>) -> Self {
+        Self {
+            visibility: LauncherVisibility::new(),
+            sections,
+            window: None,
+        }
+    }
+
+    fn handle_hotkey(&mut self, cx: &mut Context<Self>) {
+        // Same reconciliation as the launcher: the platform can destroy the
+        // window without notifying this controller, so trust the live handle
+        // rather than a possibly stale "open" flag.
+        let window_alive = self
+            .window
+            .is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_ok());
+        if !window_alive && self.window.take().is_some() {
+            log::warn!(
+                "reference panel window disappeared without a close notification; resetting for the next summon"
+            );
+        }
+
+        let action = self.visibility.on_hotkey_with_window(window_alive);
+        match action {
+            VisibilityAction::Open => self.open(cx),
+            VisibilityAction::Close => self.close(cx),
+        }
+    }
+
+    fn open(&mut self, cx: &mut Context<Self>) {
+        let display_id = kalpa_quick_menu::platform::display::display_under_cursor(cx);
+        let bounds = WindowBounds::centered(
+            display_id,
+            size(px(REFERENCE_WIDTH), px(REFERENCE_HEIGHT)),
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(bounds),
+            // Same frameless, topmost pop-up treatment as the launcher, but a
+            // separate window with read-only content.
+            titlebar: None,
+            focus: true,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_resizable: false,
+            is_minimizable: false,
+            ..WindowOptions::default()
+        };
+
+        let controller = cx.entity();
+        let sections = self.sections.clone();
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| ReferenceView::new(window, cx, controller.clone(), sections.clone()))
+        }) {
+            Ok((handle, _view)) => {
+                self.window = Some(handle);
+                if handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_err()
+                {
+                    log::warn!("reference panel window vanished immediately after creation");
+                    self.window = None;
+                    self.visibility.on_window_closed();
+                }
+            }
+            Err(error) => {
+                log::error!("failed to open the reference panel window: {error:#}");
+                self.visibility.on_window_closed();
+            }
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.visibility.on_window_closed();
+        if let Some(handle) = self.window.take()
+            && handle
+                .update(cx, |_, window, _| window.remove_window())
+                .is_err()
+        {
+            log::debug!("reference panel window was already closed");
+        }
+    }
+
+    fn on_window_closed(&mut self, _cx: &mut Context<Self>) {
+        self.visibility.on_window_closed();
+        self.window = None;
+    }
+}
+
+struct ReferenceView {
+    focus: FocusHandle,
+    controller: Entity<ReferenceController>,
+    sections: Arc<[ReferenceSection]>,
+    _activation_subscription: Subscription,
+    /// Close on deactivation only after the window has been active at least
+    /// once, so it cannot dismiss itself while it is still coming up.
+    was_active: bool,
+}
+
+impl ReferenceView {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        controller: Entity<ReferenceController>,
+        sections: Arc<[ReferenceSection]>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+
+        let was_active = window.is_window_active();
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+                // The panel has no input field; the root element owns keyboard
+                // focus so Esc reaches its handler.
+                this.focus.focus(window, cx);
+            } else if this.was_active {
+                this.close(window, cx);
+            }
+        });
+
+        let close_controller = controller.clone();
+        window.on_window_should_close(&*cx, move |_window, cx| {
+            close_controller.update(cx, |controller, cx| controller.on_window_closed(cx));
+            true
+        });
+
+        Self {
+            focus,
+            controller,
+            sections,
+            _activation_subscription: activation,
+            was_active,
+        }
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.controller
+            .update(cx, |controller, cx| controller.on_window_closed(cx));
+        window.remove_window();
+    }
+
+    fn render_sections(&self) -> Vec<AnyElement> {
+        let mut children = Vec::new();
+        for (section_index, section) in self.sections.iter().enumerate() {
+            if let Some(title) = &section.title {
+                children.push(
+                    div()
+                        .mt(px(if section_index == 0 { 0. } else { 16. }))
+                        .mb(px(4.))
+                        .text_size(px(12.))
+                        .text_color(gpui_kit::rgb(0x6b7280))
+                        .child(title.clone())
+                        .into_any_element(),
+                );
+            }
+
+            for row in &section.rows {
+                children.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(REFERENCE_ROW_HEIGHT))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(170.))
+                                .text_size(px(13.))
+                                .text_color(gpui_kit::rgb(0x2563eb))
+                                .child(row.hotkey.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(13.))
+                                .text_color(gpui_kit::rgb(0x1f2937))
+                                .whitespace_nowrap()
+                                .child(row.description.clone()),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        children
+    }
+}
+
+impl Render for ReferenceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        div()
+            .id("reference-panel")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(gpui_kit::white())
+            .p(px(20.))
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" {
+                    view.update(cx, |this, cx| this.close(window, cx));
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .text_color(gpui_kit::rgb(0x111827))
+                            .child("速查面板"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(gpui_kit::rgb(0x9ca3af))
+                            .child("Esc 关闭"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("reference-sections")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .mt(px(12.))
+                    .overflow_y_scroll()
+                    .children(self.render_sections()),
+            )
+    }
+}
+
 /// Start listening for hotkey messages on the gpui foreground executor.
-pub fn install(cx: &mut App, mut hotkeys: UnboundedReceiver<HotkeyMessage>, apps: Vec<AppEntry>) {
+pub fn install(
+    cx: &mut App,
+    mut hotkeys: UnboundedReceiver<HotkeyMessage>,
+    apps: Vec<AppEntry>,
+    reference_sections: Vec<ReferenceSection>,
+) {
     let controller = cx.new(|cx| LauncherController::new(cx, Arc::from(apps)));
+    let reference_controller =
+        cx.new(|cx| ReferenceController::new(cx, Arc::from(reference_sections.into_boxed_slice())));
 
     cx.spawn(async move |cx| {
         while let Some(message) = hotkeys.next().await {
             cx.update(|cx| match message {
                 HotkeyMessage::Toggle => {
                     controller.update(cx, |controller, cx| controller.handle_hotkey(cx));
+                }
+                HotkeyMessage::ToggleReference => {
+                    reference_controller.update(cx, |controller, cx| controller.handle_hotkey(cx));
                 }
                 HotkeyMessage::Run(action) => {
                     if let Err(error) = launch::run(&action) {
